@@ -1,3 +1,4 @@
+#import <Carbon/Carbon.h>
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 
@@ -51,7 +52,7 @@ static BOOL HasClass(id node, NSString *name) {
 
 // Bounded native accessibility traversal. Dynamic composer buttons are read from AX,
 // never inferred from a screen coordinate or browser implementation detail.
-static void Walk(id node, id window, BOOL inCodexWeb, NSUInteger depth, NSUInteger *visited, BOOL *complete,
+static void Walk(id node, id window, BOOL inCodexWeb, NSUInteger depth, NSUInteger *visited, BOOL *complete, BOOL *cardOpen,
                  NSMutableArray *dictates, NSMutableArray *stops,
                  NSMutableArray *sends, NSMutableArray *queues, NSMutableArray *webAreas) {
     if (!node || depth > 56 || !*complete) return;
@@ -62,6 +63,7 @@ static void Walk(id node, id window, BOOL inCodexWeb, NSUInteger depth, NSUInteg
         inCodexWeb = YES;
         [webAreas addObject:node];
     }
+    if (inCodexWeb && !*cardOpen && [role isEqual:@"AXGroup"] && HasClass(node,@"composer-question-open")) *cardOpen=YES;
     if ([role isEqualToString:(__bridge NSString *)kAXButtonRole]) {
         if (inCodexWeb && Same(Attr((__bridge AXUIElementRef)node,kAXWindowAttribute), window) && Enabled(node)) {
             NSString *label = Label(node);
@@ -85,7 +87,7 @@ static void Walk(id node, id window, BOOL inCodexWeb, NSUInteger depth, NSUInteg
         [role isEqualToString:(__bridge NSString *)kAXSheetRole] ||
         [role isEqualToString:@"AXDialog"]) return;
     for (id child in Children(node))
-        Walk(child, window, inCodexWeb, depth + 1, visited, complete, dictates, stops, sends, queues, webAreas);
+        Walk(child, window, inCodexWeb, depth + 1, visited, complete, cardOpen, dictates, stops, sends, queues, webAreas);
 }
 
 static BOOL QuestionAnswerButton(id button) {
@@ -116,8 +118,8 @@ static BarSnapshot *Snapshot(void) {
     NSMutableArray *dictates=[NSMutableArray array], *stops=[NSMutableArray array],
         *sends=[NSMutableArray array], *queues=[NSMutableArray array], *web=[NSMutableArray array];
     NSUInteger visited=0;
-    BOOL complete=YES;
-    Walk(window,window,NO,0,&visited,&complete,dictates,stops,sends,queues,web);
+    BOOL complete=YES, cardOpen=NO;
+    Walk(window,window,NO,0,&visited,&complete,&cardOpen,dictates,stops,sends,queues,web);
     if (!complete) return nil;
     BarSnapshot *s=[BarSnapshot new]; s.pid=pid; s.app=app; s.window=window; s.title=@"";
     for (id area in web) {
@@ -145,6 +147,7 @@ static BarSnapshot *Snapshot(void) {
     id target=nil; NSUInteger best=0, ties=0;
     for (id button in dictates) {
         BOOL question=QuestionAnswerButton(button);
+        if (cardOpen && !question) continue;
         NSUInteger rank=question ? 2 : 1;
         if (rank>best) { best=rank; target=button; ties=1; }
         else if (rank==best) ties++;
@@ -169,66 +172,40 @@ static BOOL Unchanged(BarSnapshot *s, id button, NSString *label) {
         ![Attr((__bridge AXUIElementRef)s.window,kAXModalAttribute) boolValue];
 }
 
-static BOOL Frame(id button, CGRect *rect) {
-    id position=Attr((__bridge AXUIElementRef)button,kAXPositionAttribute);
-    id size=Attr((__bridge AXUIElementRef)button,kAXSizeAttribute);
-    CGPoint point; CGSize dimensions;
-    if (!position || !size ||
-        !AXValueGetValue((__bridge AXValueRef)position,kAXValueCGPointType,&point) ||
-        !AXValueGetValue((__bridge AXValueRef)size,kAXValueCGSizeType,&dimensions) ||
-        !isfinite(point.x) || !isfinite(point.y) || dimensions.width<2 || dimensions.height<2)
-        return NO;
-    *rect=CGRectMake(point.x,point.y,dimensions.width,dimensions.height);
+// Use Codex's inline command only with its default binding. A customized
+// shortcut must never cause a different command to run on the user's draft.
+static BOOL DefaultDictationShortcut(void) {
+    NSString *path=[@"~/.codex/keybindings.json" stringByExpandingTildeInPath];
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) return YES;
+    NSData *data=[NSData dataWithContentsOfFile:path];
+    id mappings=data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![mappings isKindOfClass:NSArray.class]) return NO;
+    for (id item in mappings) {
+        if (![item isKindOfClass:NSDictionary.class]) return NO;
+        if ([[item[@"command"] description] hasSuffix:@"composer.toggleDictation"]) return NO;
+        NSString *key=[[[[item[@"key"] description] lowercaseString] stringByReplacingOccurrencesOfString:@"command" withString:@"cmd"] stringByReplacingOccurrencesOfString:@"cmdorctrl" withString:@"cmd"];
+        if ([key isEqual:@"cmd+shift+d"] || [key isEqual:@"shift+cmd+d"]) return NO;
+    }
     return YES;
 }
 
-static BOOL VerifiedClick(BarSnapshot *s, id button, NSString *label) {
-    if (!Unchanged(s,button,label) || CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,kCGMouseButtonLeft))
-        return NO;
-    CGRect rect;
-    if (!Frame(button,&rect)) return NO;
-    CGPoint point=CGPointMake(CGRectGetMidX(rect),CGRectGetMidY(rect));
-    AXUIElementRef system=AXUIElementCreateSystemWide();
-    AXUIElementSetMessagingTimeout(system,.04);
-    AXUIElementRef hit=NULL;
-    AXError error=AXUIElementCopyElementAtPosition(system,point.x,point.y,&hit);
-    CFRelease(system);
-    if (error!=kAXErrorSuccess || !hit) { if (hit) CFRelease(hit); return NO; }
-    BOOL matches=NO;
-    id node=CFBridgingRelease(hit);
-    for (NSUInteger depth=0;node && depth<6;depth++) {
-        if (Same(node,button)) { matches=YES; break; }
-        if ([Role(node) isEqualToString:(__bridge NSString *)kAXButtonRole]) return NO;
-        node=Attr((__bridge AXUIElementRef)node,kAXParentAttribute);
+static BOOL NativePress(BarSnapshot *s, id button, NSString *label) {
+    if (s.question && !QuestionAnswerButton(button)) return NO;
+    BOOL toggle=!s.question && ([label isEqual:@"Dictate"] || [label isEqual:@"Stop dictation"]) && DefaultDictationShortcut();
+    if (!Unchanged(s,button,label)) return NO;
+    if (!toggle) return AXUIElementPerformAction((__bridge AXUIElementRef)button, kAXPressAction) == kAXErrorSuccess;
+    CGEventRef down=CGEventCreateKeyboardEvent(NULL,kVK_ANSI_D,true);
+    CGEventRef up=CGEventCreateKeyboardEvent(NULL,kVK_ANSI_D,false);
+    BOOL ready=down && up;
+    if (ready) {
+        CGEventSetFlags(down,kCGEventFlagMaskCommand|kCGEventFlagMaskShift);
+        CGEventSetFlags(up,kCGEventFlagMaskCommand|kCGEventFlagMaskShift);
+        CGEventPostToPid(s.pid,down);
+        CGEventPostToPid(s.pid,up);
     }
-    if (!matches || !Unchanged(s,button,label)) return NO;
-    CGRect current;
-    if (!Frame(button,&current) || !CGRectEqualToRect(rect,current) ||
-        CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,kCGMouseButtonLeft))
-        return NO;
-
-    CGEventRef pointer=CGEventCreate(NULL);
-    if (!pointer) return NO;
-    CGPoint original=CGEventGetLocation(pointer);
-    CFRelease(pointer);
-    CGEventRef down=CGEventCreateMouseEvent(NULL,kCGEventLeftMouseDown,point,kCGMouseButtonLeft);
-    CGEventRef up=CGEventCreateMouseEvent(NULL,kCGEventLeftMouseUp,point,kCGMouseButtonLeft);
-    if (!down || !up) { if (down) CFRelease(down); if (up) CFRelease(up); return NO; }
-    CGEventSetIntegerValueField(down,kCGMouseEventClickState,1);
-    CGEventSetIntegerValueField(up,kCGMouseEventClickState,1);
-    CGEventSetFlags(down,0); CGEventSetFlags(up,0);
-    CGEventPost(kCGSessionEventTap,down);
-    CGEventPost(kCGSessionEventTap,up);
-    CFRelease(down); CFRelease(up);
-    usleep(12000);
-    pointer=CGEventCreate(NULL);
-    if (pointer) {
-        CGPoint currentPointer=CGEventGetLocation(pointer);
-        CFRelease(pointer);
-        if (fabs(currentPointer.x-point.x)<2 && fabs(currentPointer.y-point.y)<2)
-            CGWarpMouseCursorPosition(original);
-    }
-    return YES;
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    return ready;
 }
 
 // Call once during app startup on the main thread. macOS owns the consent prompt.
@@ -258,7 +235,7 @@ void BarCommand(NSString *action) {
         else if ([action isEqualToString:@"finish"] && s.recording) { button=s.stop; label=@"Stop dictation"; }
         else if ([action isEqualToString:@"recordSend"] && s.recording) { button=s.recordSend; label=@"Transcribe and send"; }
         else if ([action isEqualToString:@"queue"] && !s.recording) { button=s.queue; label=Label(button); }
-        if (!button || !label.length || !Unchanged(s,button,label)) return;
-        VerifiedClick(s,button,label);
+        if (!button || !label.length) return;
+        if (!NativePress(s,button,label)) NSLog(@"Accessibility press unconfirmed for %@",action);
     }
 }

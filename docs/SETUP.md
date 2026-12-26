@@ -12,9 +12,15 @@ Tap the three dots to choose **Projects**, **Active** or **Recent**. Active cove
 
 Five chat titles fit at once. Swipe for older threads and tap a title to open it in Codex. Bold text indicates the current conversation when its title matches uniquely.
 
+Hold a conversation for about half a second to open its Touch Bar menu. **Pin** moves it to the front of each list where it already belongs. Pins stay in the order you added them. Hold it again and tap **Unpin** to restore the usual order.
+
+Hold a project or conversation to choose **Icon** or **Short name**. The name field opens on your Mac. Save a blank name to restore the original title. **Reset** clears the name and icon and keeps the pin. The helper stores these choices locally by ID. It leaves your Codex sidebar unchanged.
+
 A **hollow circle** means a turn is running. A **green question mark** means input or attention is needed, including an interrupted turn. A **solid dot in your Mac’s accent color** means the turn finished, even if you haven’t read it. No marker means the helper could not establish a state. These indicators come from local events and can lag behind the app.
 
-Tap the **microphone** to start Codex Dictate. When Codex asks a question, the helper prefers the answer field’s Dictate button. Tap the **red waveform** to finish into the draft. Tap the **arrow while recording** to use Transcribe and send. This can submit immediately. Codex decides whether to send or queue. Outside a recording the arrow requires an explicit Queue control.
+Tap the **microphone** to start Codex Dictate. When Codex asks a question, the helper presses the answer field’s own Dictate button through Accessibility. If it cannot identify one answer button, it leaves both drafts alone. Tap the **red waveform** to finish into the draft. Tap the **arrow while recording** to use Transcribe and send. This can submit immediately. Codex decides whether to send or queue. Outside a recording the arrow requires an explicit Queue control.
+
+A short underline marks a thread that is opening. Three dots on the microphone mean a start is pending. Wait for the waveform before speaking. An amber warning means the helper could not confirm recording within three seconds. Check Codex before trying again, since the shortcut toggles recording.
 
 The system controls on the right open brightness, volume and the expanded Control Strip. Switch to another app to restore its usual Touch Bar.
 
@@ -32,7 +38,7 @@ cd codex-touchbar
 
 The script compiles the app, signs it locally and installs it at `~/Applications/Codex Touch Bar.app`. A user LaunchAgent starts it immediately and at login. It runs in the background without a Dock icon. No administrator password, Python environment or API key is required by the helper.
 
-In **System Settings → Privacy & Security → Accessibility**, add the installed Codex Touch Bar app and enable it. This lets the helper inspect the foreground Codex window and click its native buttons. The first recording may also prompt for **Microphone** access. Grant it for live levels from your Mac’s default input. If the bars stay flat after granting access, finish into the draft and start another recording. Codex needs its own microphone permission.
+In **System Settings → Privacy & Security → Accessibility**, add the installed Codex Touch Bar app and enable it. This lets the helper inspect the foreground Codex window and press its buttons through Accessibility. The first recording may also prompt for **Microphone** access. Grant it for live levels from your Mac’s default input. If the bars stay flat after granting access, finish into the draft and start another recording. Codex needs its own microphone permission.
 
 ## Check the installation
 
@@ -55,9 +61,9 @@ From the cloned repository, run `git pull --ff-only` and `./Scripts/install.sh` 
 
 Selecting a thread opens its `codex://threads/` link. The helper does not click a sidebar row. The Touch Bar itself uses a fixed 1004 by 30 point layout. A narrower available strip may clip controls.
 
-Dictate, Stop dictation, Transcribe and send, and Queue use synthetic mouse clicks. The helper reads the button’s current bounds through Accessibility, checks that the center hits that button, and checks the bounds again before clicking. It waits 12 milliseconds before restoring the pointer if it is still within two points of the click on both axes. A brief pointer jump is possible. Dispatching the click does not confirm that Codex acted on it.
+The helper checks the focused Codex window, button label and enabled state. For ordinary composer Dictate and Stop dictation it sends the default inline dictation shortcut, Command Shift D, directly to the Codex process. If the local keybindings file indicates a remap, it uses the Accessibility press action instead. Transcribe and send and Queue always use Accessibility. It never moves the pointer or retries with a mouse click. Codex can acknowledge an action without completing it. Check the recording indicator or queue before trying again.
 
-No desktop coordinates are saved. A covered or moving button, an ambiguous composer, or different control labels can prevent a click. Question routing also depends on Codex’s current interface structure. Mixed display scales, external monitors and other Touch Bar widths have not been verified.
+An ambiguous composer or a change to control labels can disable actions. Question routing also depends on Codex’s current interface structure. Mixed display scales, external monitors and other Touch Bar widths have not been verified.
 
 ## Privacy and compatibility
 
