@@ -61,7 +61,7 @@ From the cloned repository, run `git pull --ff-only` and `./Scripts/install.sh` 
 
 Selecting a thread opens its `codex://threads/` link. The helper does not click a sidebar row. The Touch Bar itself uses a fixed 1004 by 30 point layout. A narrower available strip may clip controls.
 
-The helper checks the focused Codex window, button label and enabled state. For ordinary composer Dictate and Stop dictation it sends the default inline dictation shortcut, Command Shift D, directly to the Codex process. If the local keybindings file indicates a remap, it uses the Accessibility press action instead. Transcribe and send and Queue always use Accessibility. It never moves the pointer or retries with a mouse click. Codex can acknowledge an action without completing it. Check the recording indicator or queue before trying again.
+The helper prepares the Dictate button while Codex is active and checks the window, button and question state again on tap. An expired or changed target triggers a fresh lookup. Queue and send always use a fresh lookup. For ordinary composer Dictate and Stop dictation it sends the default inline dictation shortcut, Command Shift D, directly to the Codex process. If the local keybindings file indicates a remap, it uses the Accessibility press action instead. Transcribe and send and Queue always use Accessibility. It never moves the pointer or retries with a mouse click. Codex can acknowledge an action without completing it. Check the recording indicator or queue before trying again.
 
 An ambiguous composer or a change to control labels can disable actions. Question routing also depends on Codex’s current interface structure. Mixed display scales, external monitors and other Touch Bar widths have not been verified.
 

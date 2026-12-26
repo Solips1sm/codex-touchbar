@@ -32,6 +32,7 @@ static pid_t FrontPID(void) {
 @property(strong) id app, window, dictate, stop, recordSend, queue;
 @property(copy) NSString *title;
 @property BOOL question, recording;
+@property NSTimeInterval sampled;
 @end
 @implementation BarSnapshot @end
 
@@ -189,6 +190,25 @@ static BOOL DefaultDictationShortcut(void) {
     return YES;
 }
 
+// The poller and command queue share only completed snapshots. Never reuse
+// a send action or rely on a main Dictate button surviving a question opening.
+static BarSnapshot *prepared;
+static BarSnapshot *PreparedDictation(void) {
+    BarSnapshot *s;
+    @synchronized (BarSnapshot.class) { s=prepared; prepared=nil; }
+    if (!s || NSProcessInfo.processInfo.systemUptime-s.sampled>.45 ||
+        !Unchanged(s,s.dictate,@"Dictate")) return nil;
+    if (s.question) return QuestionAnswerButton(s.dictate) ? s : nil;
+    id group=Attr((__bridge AXUIElementRef)s.dictate,kAXParentAttribute);
+    id root=Attr((__bridge AXUIElementRef)group,kAXParentAttribute);
+    NSArray *children=Children(root);
+    if (children.count!=1 || !Same(children.firstObject,group) || HasClass(root,@"composer-question-open")) return nil;
+    for (id child in Children(group))
+        if ([Role(child) isEqual:@"AXTextArea"] && [Attr((__bridge AXUIElementRef)child,kAXFocusedAttribute) boolValue])
+            return s;
+    return nil;
+}
+
 static BOOL NativePress(BarSnapshot *s, id button, NSString *label) {
     if (s.question && !QuestionAnswerButton(button)) return NO;
     BOOL toggle=!s.question && ([label isEqual:@"Dictate"] || [label isEqual:@"Stop dictation"]) && DefaultDictationShortcut();
@@ -220,6 +240,8 @@ NSDictionary *BarState(void) {
     @autoreleasepool {
         BarSnapshot *s=Snapshot();
         BOOL dictate=s && !s.recording && s.dictate && Unchanged(s,s.dictate,@"Dictate");
+        s.sampled=NSProcessInfo.processInfo.systemUptime;
+        @synchronized (BarSnapshot.class) { prepared=dictate ? s : nil; }
         BOOL queue=s && (s.recording ? s.recordSend!=nil : s.queue && Unchanged(s,s.queue,Label(s.queue)));
         return @{@"title":s.title ?: @"", @"canDictate":@(dictate),
                  @"canQueue":@(queue), @"recording":@(s.recording)};
@@ -228,8 +250,10 @@ NSDictionary *BarState(void) {
 
 void BarCommand(NSString *action) {
     @autoreleasepool {
-        BarSnapshot *s=Snapshot();
-        if (!s || ![action isKindOfClass:NSString.class]) return;
+        if (![action isKindOfClass:NSString.class]) return;
+        BarSnapshot *s=[action isEqual:@"dictate"] ? PreparedDictation() : nil;
+        if (!s) s=Snapshot();
+        if (!s) return;
         id button=nil; NSString *label=nil;
         if ([action isEqualToString:@"dictate"] && !s.recording) { button=s.dictate; label=@"Dictate"; }
         else if ([action isEqualToString:@"finish"] && s.recording) { button=s.stop; label=@"Stop dictation"; }
