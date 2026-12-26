@@ -1,0 +1,523 @@
+#import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <sys/stat.h>
+
+extern NSDictionary *BarCatalog(void);
+extern void BarShowSlider(NSView *, BOOL, void (^)(void));
+
+@interface NSTouchBarItem (VoiceBar)
++ (void)addSystemTrayItem:(NSTouchBarItem *)item;
+@end
+@interface NSTouchBar (VoiceBar)
++ (void)presentSystemModalTouchBar:(NSTouchBar *)bar placement:(NSInteger)placement systemTrayItemIdentifier:(NSString *)key;
++ (void)dismissSystemModalTouchBar:(NSTouchBar *)bar;
+@end
+
+static NSString *const launcher = @"io.github.solips1sm.codex-touchbar.launch";
+static NSString *const bundle = @"com.openai.codex";
+extern void BarStart(void);
+extern NSDictionary *BarState(void);
+extern void BarCommand(NSString *action);
+extern void MeterSetActive(BOOL active, void (^sample)(CGFloat));
+static NSURL *appURL;
+static dispatch_queue_t controlIO;
+static double now(void) { return CACurrentMediaTime(); }
+static void command(NSString *action) {
+    double start=now();
+    dispatch_async(controlIO, ^{
+        if (now()-start < .6) BarCommand(action);
+    });
+}
+static NSImage *symbol(NSString *name) {
+    return name.length ? [NSImage imageWithSystemSymbolName:name accessibilityDescription:nil] : nil;
+}
+static NSString *const lastList = @"LastList";
+static const CGFloat slot = 100;
+enum { WaveBars = 35 };
+
+static NSColor *ink(unsigned rgb) {
+    return [NSColor colorWithSRGBRed:(rgb>>16)/255. green:((rgb>>8)&255)/255. blue:(rgb&255)/255. alpha:1];
+}
+
+static void surface(NSRect box,CGFloat radius,NSColor *color,BOOL pressed) {
+    [(pressed ? [color blendedColorWithFraction:.25 ofColor:NSColor.grayColor] : color) setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:box xRadius:radius yRadius:radius] fill];
+}
+
+// Keep symbols and labels optically centered as a single unit.
+static void legend(NSRect box,NSString *title,NSImage *icon,CGFloat side,NSColor *color,NSFont *font) {
+    NSMutableParagraphStyle *line=[NSMutableParagraphStyle new];
+    line.lineBreakMode=NSLineBreakByTruncatingTail;
+    NSDictionary *style=@{NSFontAttributeName:font,NSForegroundColorAttributeName:color,NSParagraphStyleAttributeName:line};
+    CGFloat gap=icon && title.length ? 5 : 0, lead=icon ? side+gap : 0;
+    CGFloat available=NSWidth(box)-lead-10;
+    NSSize size=[title sizeWithAttributes:style];
+    if (size.width>available) {
+        // Prefer a complete word where it still uses most of the key.
+        NSString *prefix=title;
+        while (prefix.length) {
+            NSRange last=[prefix rangeOfString:@" " options:NSBackwardsSearch];
+            if (last.location==NSNotFound) break;
+            prefix=[prefix substringToIndex:last.location];
+            CGFloat w=[prefix sizeWithAttributes:style].width;
+            if (w<=available) {
+                if (w>=available*.68) { title=prefix; size.width=w; }
+                break;
+            }
+        }
+    }
+    CGFloat width=MAX(0,MIN(available,ceil(size.width)));
+    CGFloat x=round(NSMidX(box)-(width+lead)*.5);
+    if (icon) {
+        NSSize s=icon.size;
+        CGFloat scale=side/MAX(1,MAX(s.width,s.height));
+        NSRect target=NSMakeRect(x+(side-s.width*scale)/2,NSMidY(box)-s.height*scale/2,s.width*scale,s.height*scale);
+        CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
+        CGContextBeginTransparencyLayer(ctx,NULL);
+        [icon drawInRect:target];
+        [color setFill];
+        NSRectFillUsingOperation(target,NSCompositingOperationSourceIn);
+        CGContextEndTransparencyLayer(ctx);
+    }
+    if (title.length) [title drawInRect:NSMakeRect(x+lead,round(NSMidY(box)-size.height/2),width,ceil(size.height)+1) withAttributes:style];
+}
+
+@interface BarKey : NSButton {
+    CGFloat _bars[WaveBars];
+}
+- (void)sample:(CGFloat)value;
+
+@end
+@implementation BarKey
+- (void)sample:(CGFloat)value {
+    if (!self.bezelColor) { memset(_bars,0,sizeof _bars); return; }
+    if (NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
+    if (value==0 && !memcmp(_bars,(CGFloat[WaveBars]){0},sizeof _bars)) return;
+    memmove(_bars,_bars+1,sizeof _bars-sizeof(CGFloat));
+    _bars[WaveBars-1]=MIN(1,value*1.6);
+    self.needsDisplay=YES;
+}
+- (void)drawRect:(NSRect)dirty {
+    NSString *key=self.identifier;
+    BOOL speak=[key isEqual:@"speak"], arrow=[key isEqual:@"queue"];
+    BOOL chosen=self.bezelColor!=nil;
+    NSColor *fg=ink(self.enabled ? 0xf4f6f8 : 0x777e88);
+    NSRect r=self.bounds;
+    [NSColor.blackColor setFill]; NSRectFill(r);
+    if (speak || arrow) surface(r,15,ink(0x181b1f),self.highlighted);
+    else if (self.highlighted || chosen) fg=NSColor.controlAccentColor;
+    if (speak && chosen) {
+        [ink(0xff4858) setFill];
+        BOOL reduced=NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+        for (int i=0;i<WaveBars;i++) {
+            CGFloat h=2.5+18*(reduced ? .22 : _bars[i]);
+            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(NSMidX(r)-1+(i-WaveBars/2)*4,15-h/2,2,h) xRadius:1 yRadius:1] fill];
+        }
+        return;
+    }
+    legend(r,self.title,self.image,arrow ? 21 : speak ? 19 : [key isEqual:@"expand"] ? 12:15,fg,
+           [NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeMini] weight:NSFontWeightSemibold]);
+}
+- (void)highlight:(BOOL)flag { [super highlight:flag]; self.needsDisplay=YES; }
+@end
+
+@interface Entry : NSScrubberItemView
+@property(copy) NSString *text;
+@property BOOL current;
+@property(copy) NSString *status;
+@end
+@implementation Entry
+- (void)drawRect:(NSRect)dirty {
+    [NSColor.blackColor setFill]; NSRectFill(self.bounds);
+    NSColor *fg=self.highlighted ? NSColor.controlAccentColor :
+        ink(_current ? 0xffffff : 0xbec4cc);
+    BOOL marked=_status && ![_status isEqual:@"Unknown"];
+    NSRect title=NSOffsetRect(self.bounds,0,self.isFlipped ? 1 : -1);
+    if (marked) title.size.width-=13;
+    legend(title,_text,nil,0,fg,
+           [NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeMini]
+                             weight:_current ? NSFontWeightBold : NSFontWeightMedium]);
+    if (!marked) return;
+    // Same optical center for every state, independent of title weight and width.
+    CGFloat x=NSMaxX(self.bounds)-9, y=NSMidY(self.bounds);
+    if ([_status isEqual:@"Working"]) {
+        NSBezierPath *ring=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-3,y-3,6,6)];
+        ring.lineWidth=1;
+        [ink(0xf1f4fa) setStroke]; [ring stroke];
+    } else if ([_status isEqual:@"Done"]) {
+        [NSColor.controlAccentColor setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-3,y-3,6,6)] fill];
+    } else {
+        legend(NSMakeRect(x-8,y-8,16,16),@"",symbol(@"questionmark.circle.fill"),11,
+               ink(0x40e780),[NSFont systemFontOfSize:10]);
+    }
+}
+- (void)setHighlighted:(BOOL)highlighted { [super setHighlighted:highlighted]; self.needsDisplay=YES; }
+@end
+
+@interface VoiceBar : NSObject <NSApplicationDelegate,NSTouchBarDelegate,NSScrubberDataSource,NSScrubberFlowLayoutDelegate> {
+    NSTouchBar *_bar;
+    NSCustomTouchBarItem *_tray;
+    NSView *_row, *_home, *_list;
+    NSScrubber *_strip;
+    NSButton *_speak, *_queue;
+    NSDictionary *_catalog, *_state;
+    NSArray *_items;
+    NSString *_page, *_selected, *_requested, *_previous;
+    BOOL _shown, _expanded, _editing, _updating, _starting, _tracking, _away, _stale;
+    double _started, _lastPress;
+    dispatch_source_t _poll;
+    dispatch_queue_t _navigation;
+}
+@end
+
+@implementation VoiceBar
+- (NSButton *)button:(NSView *)parent x:(CGFloat)x width:(CGFloat)width title:(NSString *)title image:(NSString *)icon action:(NSString *)action label:(NSString *)label {
+    BarKey *b=[[BarKey alloc] init];
+    b.title=title; b.target=self; b.action=@selector(tap:); b.bordered=NO;
+    b.identifier=action;
+    b.bezelStyle=NSBezelStyleRounded;
+    b.font=[NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
+    b.image=symbol(icon);
+    b.imagePosition=title.length ? NSImageLeading : NSImageOnly;
+    b.frame=NSMakeRect(x,0,width,30);
+    b.wantsLayer=YES;
+    [b setAccessibilityLabel:label];
+    [parent addSubview:b];
+    return b;
+}
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    appURL=[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundle] ?: [NSURL fileURLWithPath:@"/Applications/ChatGPT.app"];
+    controlIO=dispatch_queue_create("voice.commands",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0));
+    _navigation=dispatch_queue_create("voice.navigation",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INITIATED,0));
+    void *lib=dlopen("/System/Library/PrivateFrameworks/DFRFoundation.framework/DFRFoundation",RTLD_NOW);
+    void (*closeBox)(bool)=lib?dlsym(lib,"DFRSystemModalShowsCloseBoxWhenFrontMost"):NULL;
+    void (*present)(CFStringRef,bool)=lib?dlsym(lib,"DFRElementSetControlStripPresenceForIdentifier"):NULL;
+    if (closeBox) closeBox(false);
+    _tray=[[NSCustomTouchBarItem alloc] initWithIdentifier:launcher];
+    NSImage *icon=[[NSImage alloc] initWithContentsOfURL:[appURL URLByAppendingPathComponent:@"Contents/Resources/icon-chatgpt.png"]] ?: [NSWorkspace.sharedWorkspace iconForFile:appURL.path];
+    icon.size=NSMakeSize(25,25);
+    NSButton *launch=[NSButton buttonWithImage:icon target:self action:@selector(launch:)];
+    launch.bezelStyle=NSBezelStyleRounded;
+    [launch setAccessibilityLabel:@"Open Codex"];
+    [launch.widthAnchor constraintEqualToConstant:52].active=YES;
+    _tray.view=launch;
+    if (present && [NSTouchBarItem respondsToSelector:@selector(addSystemTrayItem:)]) {
+        [NSTouchBarItem addSystemTrayItem:_tray]; present((__bridge CFStringRef)launcher,true);
+    }
+    BarStart();
+    _bar=[NSTouchBar new]; _bar.delegate=self; _bar.defaultItemIdentifiers=@[@"io.github.solips1sm.codex-touchbar.row"];
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self selector:@selector(activate:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+    [self observeState];
+    [self activate:nil];
+}
+- (void)launch:(id)sender {
+    _expanded=NO;
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:appURL configuration:[NSWorkspaceOpenConfiguration configuration] completionHandler:nil];
+    [self activate:nil];
+}
+- (void)activate:(NSNotification *)note {
+    BOOL front=[NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:bundle];
+    if (!front) { _expanded=NO; _requested=nil; }
+    if (front && !_expanded && !_shown && [NSTouchBar respondsToSelector:@selector(presentSystemModalTouchBar:placement:systemTrayItemIdentifier:)]) {
+        if (_row && !_editing) [self restoreList];
+        [NSTouchBar presentSystemModalTouchBar:_bar placement:1 systemTrayItemIdentifier:launcher];
+        _shown=YES;
+    } else if ((!front || _expanded) && _shown) {
+        [NSTouchBar dismissSystemModalTouchBar:_bar]; _shown=NO;
+    }
+}
+- (NSTouchBarItem *)touchBar:(NSTouchBar *)bar makeItemForIdentifier:(NSTouchBarItemIdentifier)identifier {
+    NSCustomTouchBarItem *item=[[NSCustomTouchBarItem alloc] initWithIdentifier:identifier];
+    _row=[[NSView alloc] initWithFrame:NSMakeRect(0,0,1004,30)];
+    [_row.widthAnchor constraintEqualToConstant:1004].active=YES;
+    [_row.heightAnchor constraintEqualToConstant:30].active=YES;
+    _home=[[NSView alloc] initWithFrame:NSMakeRect(0,0,540,30)];
+    _list=[[NSView alloc] initWithFrame:_home.frame];
+    [_row addSubview:_home]; [_row addSubview:_list];
+    NSArray *names=@[@"Projects",@"Active",@"Recent"], *icons=@[@"folder",@"bolt.fill",@"clock"];
+    for (int i=0;i<3;i++) [self button:_home x:180*i width:180 title:names[i] image:icons[i] action:names[i] label:names[i]];
+    [self button:_list x:0 width:40 title:@"" image:@"ellipsis" action:@"home" label:@"Menu"];
+    _strip=[[NSScrubber alloc] initWithFrame:NSMakeRect(40,0,5*slot,30)];
+    NSScrubberFlowLayout *layout=[NSScrubberFlowLayout new];
+    layout.itemSize=NSMakeSize(slot,30);
+    layout.itemSpacing=0;
+    _strip.scrubberLayout=layout;
+    _strip.itemAlignment=NSScrubberAlignmentLeading;
+    _strip.mode=NSScrubberModeFree; _strip.continuous=NO; _strip.showsArrowButtons=NO;
+    _strip.showsAdditionalContentIndicators=NO;
+    _strip.selectionOverlayStyle=nil; _strip.selectionBackgroundStyle=nil;
+    [_strip registerClass:Entry.class forItemIdentifier:@"entry"];
+    _strip.delegate=self; _strip.dataSource=self;
+    _strip.wantsLayer=YES; [_list addSubview:_strip];
+    _speak=[self button:_row x:542 width:166 title:@"" image:@"mic.fill" action:@"speak" label:@"Speak in Codex"];
+    _queue=[self button:_row x:712 width:166 title:@"" image:@"arrow.up" action:@"queue" label:@"Queue message"];
+    _queue.image=[_queue.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:21 weight:NSFontWeightSemibold]];
+    [self button:_row x:878 width:34 title:@"" image:@"chevron.left" action:@"expand" label:@"System controls"];
+    [self button:_row x:912 width:46 title:@"" image:@"sun.max.fill" action:@"light" label:@"Brightness"];
+    [self button:_row x:958 width:46 title:@"" image:@"speaker.wave.2.fill" action:@"volume" label:@"Volume"];
+    [self restoreList]; [self sync]; item.view=_row;
+    return item;
+}
+- (void)restoreList {
+    NSString *page=[NSUserDefaults.standardUserDefaults stringForKey:lastList] ?: @"Recent";
+    if (_catalog && ![@[@"Projects",@"Active",@"Recent"] containsObject:page] &&
+        ![[_catalog[@"projects"] valueForKey:@"id"] containsObject:page]) page=@"Projects";
+    [self show:page];
+}
+- (void)choose:(NSString *)page {
+    [NSUserDefaults.standardUserDefaults setObject:page forKey:lastList];
+    [self show:page];
+}
+- (void)home {
+    NSString *selected=[_page isEqual:@"Active"] || [_page isEqual:@"Recent"] ? _page : @"Projects";
+    for (NSButton *button in _home.subviews)
+        button.bezelColor=[button.identifier isEqual:selected] ? [NSColor colorWithRed:.10 green:.33 blue:.67 alpha:1] : nil;
+    _page=nil;
+    _home.hidden=NO; _list.hidden=YES;
+}
+- (void)sync {
+    BOOL recording=[_state[@"recording"] boolValue];
+    if (recording) _starting=NO;
+    // Start on contact. Finish and all submission actions still require release.
+    [_speak sendActionOn:recording ? NSEventMaskLeftMouseUp : NSEventMaskLeftMouseDown];
+    _speak.image=symbol(_starting ? @"ellipsis" : @"mic.fill");
+    [_speak setAccessibilityLabel:recording ? @"Finish into draft" : @"Speak in Codex"];
+    _speak.enabled=!_starting && (recording || [_state[@"canDictate"] boolValue]);
+    _speak.bezelColor=recording ? NSColor.systemRedColor : nil;
+    if (!recording) [(BarKey *)_speak sample:0];
+    [_queue setAccessibilityLabel:recording ? @"Transcribe and send" : @"Queue message"];
+    _queue.enabled=[_state[@"canQueue"] boolValue] && !_requested && !_starting;
+    if (_requested) _speak.enabled=NO;
+    _speak.needsDisplay=_queue.needsDisplay=YES;
+}
+- (void)observeState {
+    _poll=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,controlIO);
+    dispatch_source_set_timer(_poll,DISPATCH_TIME_NOW,150*NSEC_PER_MSEC,10*NSEC_PER_MSEC);
+    __block NSDictionary *last;
+    __block double refresh=0;
+    dispatch_queue_t reader=dispatch_queue_create("catalog",DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t available=dispatch_semaphore_create(1);
+    dispatch_source_set_event_handler(_poll,^{
+        @autoreleasepool {
+            BOOL front=[NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:bundle];
+            NSDictionary *state=front ? (BarState() ?: @{}) : @{};
+            if (![state isEqual:last]) {
+                last=[state copy];
+                dispatch_async(dispatch_get_main_queue(),^{ [self accept:state]; });
+                MeterSetActive([state[@"recording"] boolValue], ^(CGFloat sample) {
+                    if (self->_shown) [(BarKey *)self->_speak sample:sample];
+                });
+            }
+            if (!front) return;
+            if (now()>=refresh && dispatch_semaphore_wait(available,DISPATCH_TIME_NOW)==0) {
+                refresh=now()+1;
+                dispatch_async(reader,^{
+                    @autoreleasepool {
+                        NSDictionary *catalog=BarCatalog();
+                        dispatch_async(dispatch_get_main_queue(),^{
+                            if (![catalog isEqual:self->_catalog] && [catalog[@"chats"] count]) {
+                                BOOL initial=!self->_catalog;
+                                BOOL changed=![catalog[@"chats"] isEqual:self->_catalog[@"chats"]] ||
+                                             ![catalog[@"projects"] isEqual:self->_catalog[@"projects"]];
+                                self->_catalog=catalog;
+                                [self accept:self->_state];
+                                if (changed) self->_stale=YES;
+                                if (self->_page) [self updateSelection];
+                                if (initial && self->_page) [self restoreList];
+                            }
+                            if (self->_stale && self->_shown && !self->_tracking && !self->_away &&
+                                !self->_requested && !self->_editing && !self->_starting && ![self->_state[@"recording"] boolValue] &&
+                                ([self->_page isEqual:@"Recent"] || [self->_page isEqual:@"Active"]))
+                                [self show:self->_page];
+                        });
+                    }
+                    dispatch_semaphore_signal(available);
+                });
+            }
+        }
+    });
+    dispatch_resume(_poll);
+}
+- (void)accept:(NSDictionary *)state {
+    _state=state;
+    NSString *identity=nil;
+    NSString *title=state[@"title"];
+    if (title.length) {
+        for (NSDictionary *chat in _catalog[@"chats"]) {
+            if ([chat[@"name"] caseInsensitiveCompare:title]==NSOrderedSame) {
+                if (identity) {identity=nil; break;}
+                identity=chat[@"id"];
+            }
+        }
+    }
+    if (_requested && [_requested isEqual:identity]) {
+        NSLog(@"navigation confirmed title_ms=%.1f",(now()-_started)*1000);
+        _requested=nil;
+        [self updateSelection];
+    }
+    if (!_requested && ![_selected isEqual:identity] && (_selected || identity)) {
+        _selected=identity;
+        if (_page) [self updateSelection];
+    }
+    [self sync];
+}
+- (BOOL)isProject { return [_page isEqual:@"Projects"]; }
+- (NSString *)selection {
+    if (![self isProject]) return _selected;
+    for (NSDictionary *r in _catalog[@"chats"]) if ([r[@"id"] isEqual:_selected]) return r[@"project"];
+    return nil;
+}
+- (void)configure:(Entry *)entry at:(NSInteger)i {
+    if (!entry || i<0 || i>=(NSInteger)_items.count) return;
+    NSDictionary *row=_items[i];
+    NSString *name=row[@"name"];
+    BOOL current=[row[@"id"] isEqual:[self selection]];
+    entry.current=current;
+    entry.text=[name stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    entry.status=[self isProject] ? nil : _catalog[@"statuses"][row[@"id"]];
+    [entry setAccessibilityValue:entry.status];
+    [entry setAccessibilityLabel:name];
+    [entry setAccessibilitySelected:current];
+    entry.needsDisplay=YES;
+}
+- (void)updateSelection {
+    for (NSInteger i=0;i<(NSInteger)_items.count;i++) {
+        Entry *entry=(Entry *)[_strip itemViewForItemAtIndex:i];
+        if (entry) [self configure:entry at:i];
+    }
+}
+- (void)show:(NSString *)page {
+    double start=now();
+    _page=page;
+    _stale=_away=NO;
+    NSArray *rows=_catalog[@"chats"] ?: @[];
+    if ([self isProject]) rows=_catalog[@"projects"] ?: @[];
+    else if ([page isEqual:@"Active"]) rows=[rows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"active == YES"]];
+    else if (![page isEqual:@"Recent"]) {
+        rows=[rows filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"project == %@",page]];
+        for (NSDictionary *p in _catalog[@"projects"]) if ([p[@"id"] isEqual:page] && [p[@"order"] count]) {
+            NSArray *order=p[@"order"];
+            rows=[rows sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a,NSDictionary *b){
+                NSUInteger i=[order indexOfObject:a[@"id"]],j=[order indexOfObject:b[@"id"]];
+                return i<j ? NSOrderedAscending : (i>j ? NSOrderedDescending : NSOrderedSame);
+            }];
+            break;
+        }
+    }
+    if (!rows.count) rows=@[@{@"id":@"", @"name":_catalog ? @"No chats" : @"Loading"}];
+    _items=rows;
+    _updating=YES;
+    _home.hidden=YES; _list.hidden=NO;
+    _strip.selectedIndex=-1;
+    [_strip reloadData];
+    if (_items.count) {
+        NSUInteger idx=[[_items valueForKey:@"id"] indexOfObject:[self selection] ?: @""];
+        BOOL latest=[page isEqual:@"Recent"] || [page isEqual:@"Active"];
+        [_strip scrollItemAtIndex:latest || idx==NSNotFound || idx<5 ? 0 : idx-2 toAlignment:NSScrubberAlignmentLeading];
+    }
+    _updating=NO;
+    [_strip layoutSubtreeIfNeeded];
+    double layout=now();
+    dispatch_async(dispatch_get_main_queue(),^{
+        NSLog(@"list %@ items=%lu layout_ms=%.2f next_turn_ms=%.2f",[page isEqual:@"Recent"]?@"recent":@"other",(unsigned long)rows.count,(layout-start)*1000,(now()-start)*1000);
+    });
+}
+- (void)didBeginInteractingWithScrubber:(NSScrubber *)s { _tracking=YES; }
+- (void)didFinishInteractingWithScrubber:(NSScrubber *)s { _tracking=NO; }
+- (void)didCancelInteractingWithScrubber:(NSScrubber *)s { _tracking=NO; }
+- (void)scrubber:(NSScrubber *)s didChangeVisibleRange:(NSRange)range { _away=range.location>0; }
+- (NSInteger)numberOfItemsForScrubber:(NSScrubber *)scrubber { return _items.count; }
+- (NSScrubberItemView *)scrubber:(NSScrubber *)scrubber viewForItemAtIndex:(NSInteger)i {
+    Entry *entry=[scrubber makeItemWithIdentifier:@"entry" owner:self];
+    [self configure:entry at:i]; return entry;
+}
+- (void)scrubber:(NSScrubber *)scrubber didSelectItemAtIndex:(NSInteger)i {
+    if (_updating || i<0 || i>=(NSInteger)_items.count || !_shown) return;
+    NSString *key=_items[i][@"id"];
+    if (!key.length) return;
+    if ([self isProject]) {
+        dispatch_async(dispatch_get_main_queue(),^{ if ([self isProject]) [self choose:key]; });
+    } else {
+        // NSScrubber suppresses a repeat tap even if Codex changed through its own UI.
+        dispatch_async(dispatch_get_main_queue(),^{
+            self->_updating=YES;
+            self->_strip.selectedIndex=-1;
+            self->_updating=NO;
+        });
+        [self openChat:key];
+    }
+}
+- (void)openChat:(NSString *)key {
+    if (![NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:bundle] ||
+        ![[NSUUID alloc] initWithUUIDString:key] || [key isEqual:_requested] || [_state[@"recording"] boolValue]) return;
+    if (_starting) return;
+    double start=now();
+    _started=start; _requested=key; _previous=_selected; _selected=key;
+    [self updateSelection]; [self sync];
+    NSURL *url=[NSURL URLWithString:[@"codex://threads/" stringByAppendingString:key]];
+    pid_t pid=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    dispatch_async(_navigation,^{
+        if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid || now()-start>.5) return;
+        NSWorkspaceOpenConfiguration *cfg=[NSWorkspaceOpenConfiguration configuration];
+        cfg.activates=NO;
+        [NSWorkspace.sharedWorkspace openURLs:@[url] withApplicationAtURL:appURL configuration:cfg completionHandler:^(NSRunningApplication *app,NSError *err) {
+            NSLog(@"navigation accepted=%d workspace_ms=%.2f",app!=nil,(now()-start)*1000);
+            if (err) dispatch_async(dispatch_get_main_queue(),^{
+                if (self->_started==start && self->_requested) {
+                    self->_requested=nil; self->_selected=self->_previous;
+                    [self updateSelection]; [self sync];
+                }
+            });
+        }];
+    });
+    NSLog(@"navigation dispatch_ms=%.2f",(now()-start)*1000);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,6*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+        if (self->_started==start && self->_requested) {
+            self->_requested=nil;
+            [self accept:self->_state];
+            [self updateSelection];
+            NSLog(@"navigation title unconfirmed");
+        }
+    });
+}
+- (void)tap:(NSButton *)b {
+    NSString *a=b.identifier;
+    if ([a isEqual:@"home"]) [self home];
+    else if ([a isEqual:@"expand"]) { _expanded=YES; [self activate:nil]; }
+    else if ([a isEqual:@"light"] || [a isEqual:@"volume"]) {
+        if (!_editing) {
+            _editing=YES;
+            BarShowSlider(_row,[a isEqual:@"light"],^{ self->_editing=NO; self->_home.hidden=self->_page!=nil; self->_list.hidden=self->_page==nil; });
+        }
+    } else if ([a isEqual:@"speak"] || [a isEqual:@"queue"]) {
+        if (now()-_lastPress<.2) return;
+        _lastPress=now();
+        NSEvent *event=NSApp.currentEvent;
+        double age=event ? (NSProcessInfo.processInfo.systemUptime-event.timestamp)*1000 : -1;
+        NSLog(@"Touch Bar %@ recording=%d event=%ld age_ms=%.2f",a,[_state[@"recording"] boolValue],(long)event.type,age);
+        BOOL recording=[_state[@"recording"] boolValue];
+        if ([a isEqual:@"speak"] && !recording) {
+            _starting=YES;
+            [self sync];
+            double stamp=_lastPress;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,3*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+                if (self->_lastPress==stamp && self->_starting) { self->_starting=NO; [self sync]; }
+            });
+        }
+        command([a isEqual:@"speak"] ? (recording?@"finish":@"dictate") : (recording?@"recordSend":@"queue"));
+    } else [self choose:a];
+}
+@end
+int main(void) {
+    @autoreleasepool {
+        NSApplication *app=NSApplication.sharedApplication;
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        __attribute__((objc_precise_lifetime)) VoiceBar *delegate=[VoiceBar new];
+        app.delegate=delegate;
+        [app run];
+    }
+    return 0;
+}
