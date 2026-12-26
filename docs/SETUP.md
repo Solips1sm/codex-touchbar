@@ -51,6 +51,14 @@ launchctl kickstart -k "gui/$(id -u)/io.github.solips1sm.codex-touchbar"
 
 From the cloned repository, run `git pull --ff-only` and `./Scripts/install.sh` to update. Run `./Scripts/uninstall.sh` to stop the helper and remove its login agent and installed app. The saved list preference remains. To clear it, run `defaults delete io.github.solips1sm.codex-touchbar LastList`.
 
+## How it interacts with Codex
+
+Selecting a thread opens its `codex://threads/` link. The helper does not click a sidebar row. The Touch Bar itself uses a fixed 1004 by 30 point layout. A narrower available strip may clip controls.
+
+Dictate, Stop dictation, Transcribe and send, and Queue use synthetic mouse clicks. The helper reads the button’s current bounds through Accessibility, checks that the center hits that button, and checks the bounds again before clicking. It waits 12 milliseconds before restoring the pointer if it is still within two points of the click on both axes. A brief pointer jump is possible. Dispatching the click does not confirm that Codex acted on it.
+
+No desktop coordinates are saved. A covered or moving button, an ambiguous composer, or different control labels can prevent a click. Question routing also depends on Codex’s current interface structure. Mixed display scales, external monitors and other Touch Bar widths have not been verified.
+
 ## Privacy and compatibility
 
 The helper reads `~/.codex/.codex-global-state.json`, `~/.codex/state_5.sqlite` and local session logs. Those files can contain private prompts and answers. The status reader examines turn and question events locally. Titles are visible on the Touch Bar. The level meter processes microphone buffers in memory and does not save audio. The helper has no analytics or transcription service. Codex handles transcription and submitted prompts under its own settings.
@@ -61,7 +69,7 @@ This is an independent experimental project. It uses private macOS Touch Bar API
 
 Run `./build.sh` to build and verify the signature without installing. The result is `build/Codex Touch Bar.app`. Set `CODE_SIGN_IDENTITY` to use a local signing identity.
 
-[VoiceBar.m](Sources/VoiceBar.m) lays out the scrubber and opens threads. [BarCatalog.m](Sources/BarCatalog.m) reads local projects and turn events. [Controls.m](Sources/Controls.m) resolves the native buttons. [Meter.m](Sources/Meter.m) computes microphone levels. [BarSystem.m](Sources/BarSystem.m) owns the sliders.
+[VoiceBar.m](../Sources/VoiceBar.m) lays out the scrubber and opens threads. [BarCatalog.m](../Sources/BarCatalog.m) reads local projects and turn events. [Controls.m](../Sources/Controls.m) resolves the native buttons. [Meter.m](../Sources/Meter.m) computes microphone levels. [BarSystem.m](../Sources/BarSystem.m) owns the sliders.
 
 The initial standalone release was compiled and signature checked. The original integrated version ran on physical hardware. The standalone voice controls still need validation on a clean Mac. If you report a problem, include macOS and Codex versions and the affected control. Please keep private session logs and chat titles out of public issues.
 
