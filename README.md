@@ -2,8 +2,9 @@
 
 I built this for the moment when one Codex chat is running tests, another has a question and I’m halfway through a prompt in a third. On a MacBook Pro with a Touch Bar, I can see all three, switch threads and dictate the next prompt without opening the sidebar.
 
-![Codex Touch Bar with five chats, status indicators, microphone and send controls](docs/hero.png)
+[![Codex Touch Bar with five chats, status indicators, microphone and send controls](docs/hero.png)](docs/demo.mp4)
 
+[Watch the 25 second silent demo](docs/demo.mp4). The demo uses native AppKit renders with example conversations and microphone levels.
 
 ## What each control does
 
