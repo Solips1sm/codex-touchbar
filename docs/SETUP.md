@@ -1,0 +1,68 @@
+# Codex Touch Bar
+
+I built this for the moment when one Codex chat is running tests, another has a question and I’m halfway through a prompt in a third. On a MacBook Pro with a Touch Bar, I can see all three, switch threads and dictate the next prompt without opening the sidebar.
+
+[![Codex Touch Bar with five chats, status indicators, microphone and send controls](hero.png)](demo.mp4)
+
+[Watch the 25 second silent demo](demo.mp4). The demo uses native AppKit renders with example conversations and microphone levels.
+
+## What each control does
+
+Tap the three dots to choose **Projects**, **Active** or **Recent**. Active covers conversations updated within 24 hours. Recent follows Codex’s local recency order. Pick a project to see its chats. The bar remembers the last list or project when you switch apps or restart.
+
+Five chat titles fit at once. Swipe for older threads and tap a title to open it in Codex. Bold text indicates the current conversation when its title matches uniquely.
+
+A **hollow circle** means a turn is running. A **green question mark** means input or attention is needed, including an interrupted turn. A **solid dot in your Mac’s accent color** means the turn finished, even if you haven’t read it. No marker means the helper could not establish a state. These indicators come from local events and can lag behind the app.
+
+Tap the **microphone** to start Codex Dictate. When Codex asks a question, the helper prefers the answer field’s Dictate button. Tap the **red waveform** to finish into the draft. Tap the **arrow while recording** to use Transcribe and send. This can submit immediately. Codex decides whether to send or queue. Outside a recording the arrow requires an explicit Queue control.
+
+The system controls on the right open brightness, volume and the expanded Control Strip. Switch to another app to restore its usual Touch Bar.
+
+## Install from source
+
+Use a MacBook Pro with a physical Touch Bar, macOS 13 or later, Xcode Command Line Tools and the Codex desktop app. Open Codex and create a local chat first. The current integration expects English control labels and the local files described below.
+
+If you don’t have the developer tools, run `xcode-select --install` and wait for installation to finish. Then run these commands in Terminal.
+
+```sh
+git clone https://github.com/Solips1sm/codex-touchbar.git
+cd codex-touchbar
+./Scripts/install.sh
+```
+
+The script compiles the app, signs it locally and installs it at `~/Applications/Codex Touch Bar.app`. A user LaunchAgent starts it immediately and at login. It runs in the background without a Dock icon. No administrator password, Python environment or API key is required by the helper.
+
+In **System Settings → Privacy & Security → Accessibility**, add the installed Codex Touch Bar app and enable it. This lets the helper inspect the foreground Codex window and click its native buttons. The first recording may also prompt for **Microphone** access. Grant it for live levels from your Mac’s default input. If the bars stay flat after granting access, finish into the draft and start another recording. Codex needs its own microphone permission.
+
+## Check the installation
+
+Bring Codex to the foreground. Open Recent, switch to another thread and confirm the title in Codex. Try dictating into an empty draft. Tap the waveform to stop and check that the words appear without sending. Only use the arrow when you intend to submit.
+
+If the bar stays empty, check that Codex has local conversations, the Touch Bar is showing app controls and no other Touch Bar replacement is taking over. If the microphone stays disabled, check Accessibility and close any modal dialog. Multiple ambiguous composers can disable an action. Rebuilding with a local signature may require removing and adding the app again in Accessibility.
+
+To check the login service or restart it after a permissions change, use Terminal.
+
+```sh
+launchctl print "gui/$(id -u)/io.github.solips1sm.codex-touchbar"
+launchctl kickstart -k "gui/$(id -u)/io.github.solips1sm.codex-touchbar"
+```
+
+## Update or remove
+
+From the cloned repository, run `git pull --ff-only` and `./Scripts/install.sh` to update. Run `./Scripts/uninstall.sh` to stop the helper and remove its login agent and installed app. The saved list preference remains. To clear it, run `defaults delete io.github.solips1sm.codex-touchbar LastList`.
+
+## Privacy and compatibility
+
+The helper reads `~/.codex/.codex-global-state.json`, `~/.codex/state_5.sqlite` and local session logs. Those files can contain private prompts and answers. The status reader examines turn and question events locally. Titles are visible on the Touch Bar. The level meter processes microphone buffers in memory and does not save audio. The helper has no analytics or transcription service. Codex handles transcription and submitted prompts under its own settings.
+
+This is an independent experimental project. It uses private macOS Touch Bar APIs, Codex deep links, accessibility labels and an undocumented local database schema. Updates to macOS or Codex can break these integrations. The source build is locally signed and not notarized. It is unaffiliated with Apple and OpenAI.
+
+## Development
+
+Run `./build.sh` to build and verify the signature without installing. The result is `build/Codex Touch Bar.app`. Set `CODE_SIGN_IDENTITY` to use a local signing identity.
+
+[VoiceBar.m](Sources/VoiceBar.m) lays out the scrubber and opens threads. [BarCatalog.m](Sources/BarCatalog.m) reads local projects and turn events. [Controls.m](Sources/Controls.m) resolves the native buttons. [Meter.m](Sources/Meter.m) computes microphone levels. [BarSystem.m](Sources/BarSystem.m) owns the sliders.
+
+The initial standalone release was compiled and signature checked. The original integrated version ran on physical hardware. The standalone voice controls still need validation on a clean Mac. If you report a problem, include macOS and Codex versions and the affected control. Please keep private session logs and chat titles out of public issues.
+
+[MIT license](../LICENSE)
