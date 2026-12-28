@@ -8,15 +8,9 @@
 static const void *BarSliderControllerKey = &BarSliderControllerKey;
 
 @interface BarSliderController : NSObject
-@property(nonatomic, weak) NSView *row;
-@property(nonatomic, copy) void (^done)(void);
-@property(nonatomic, strong) NSMutableArray<NSView *> *hidden;
 @property(nonatomic) AudioDeviceID audioDevice;
-@property(nonatomic) BOOL brightness;
-@property(nonatomic) BOOL finished;
 @property(nonatomic) void *displayServices;
 - (void)slide:(NSSlider *)sender;
-- (void)finish:(id)sender;
 - (void)mute:(id)sender;
 @end
 
@@ -92,77 +86,52 @@ static const void *BarSliderControllerKey = &BarSliderControllerKey;
     return @(muted != 0);
 }
 
+- (void)dealloc {
+    if (_displayServices) dlclose(_displayServices);
+}
+
 - (void)slide:(NSSlider *)sender {
-    NSNumber *value = @(sender.floatValue);
-    if (self.brightness) [self brightnessValue:value];
+    NSNumber *value=@(sender.floatValue);
+    if (sender.tag==1) [self brightnessValue:value];
     else [self volumeValue:value];
 }
 
-- (void)finish:(id)sender {
-    if (self.finished) return;
-    self.finished = YES;
-    NSView *row = self.row;
-    for (NSView *view in self.hidden) view.hidden = NO;
-    for (NSView *view in [row.subviews copy]) {
-        if (view.tag == 90210) [view removeFromSuperview];
-    }
-    if (row) objc_setAssociatedObject(row, BarSliderControllerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (self.displayServices) { dlclose(self.displayServices); self.displayServices = NULL; }
-    void (^done)(void) = self.done;
-    self.done = nil;
-    if (done) done();
+- (void)displayMute:(NSButton *)button {
+    NSNumber *muted=[self muteValue:nil];
+    button.enabled=muted!=nil;
+    button.bezelColor=muted.boolValue ? NSColor.controlAccentColor : nil;
+    button.accessibilityLabel=muted.boolValue ? @"Unmute output" : @"Mute output";
+    button.needsDisplay=YES;
 }
 
-- (void)mute:(id)sender {
-    NSNumber *current = [self muteValue:nil];
+- (void)mute:(NSButton *)sender {
+    NSNumber *current=[self muteValue:nil];
     if (current) [self muteValue:@(!current.boolValue)];
+    [self displayMute:sender];
 }
-
 @end
 
-void BarShowSlider(NSView *row, BOOL brightness, void (^done)(void)) {
-    if (!row) { if (done) done(); return; }
-    BarSliderController *controller = [BarSliderController new];
-    controller.row = row;
-    controller.brightness = brightness;
-    controller.done = [done copy];
-    controller.hidden = [NSMutableArray array];
-    NSNumber *value = brightness ? [controller brightnessValue:nil] : [controller volumeValue:nil];
-    if (!value) {
-        if (controller.displayServices) dlclose(controller.displayServices);
-        if (done) done();
-        return;
+void BarSystemControls(NSView *panel, NSButton *mute) {
+    BarSliderController *controller=[BarSliderController new];
+    objc_setAssociatedObject(panel,BarSliderControllerKey,controller,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    for (NSInteger i=0;i<2;i++) {
+        NSString *name=i ? @"Output volume" : @"Screen brightness";
+        NSNumber *value=i ? [controller volumeValue:nil] : [controller brightnessValue:nil];
+        NSImage *symbol=[NSImage imageWithSystemSymbolName:i ? @"speaker.wave.2.fill" : @"sun.max.fill" accessibilityDescription:nil];
+        NSImageView *icon=[NSImageView imageViewWithImage:symbol];
+        CGFloat x=60+i*425;
+        icon.frame=NSMakeRect(x,5,24,20);
+        icon.contentTintColor=NSColor.whiteColor;
+        [panel addSubview:icon];
+        NSSlider *slider=[NSSlider sliderWithValue:value.doubleValue minValue:0 maxValue:1 target:controller action:@selector(slide:)];
+        slider.frame=NSMakeRect(x+34,0,362,30);
+        slider.enabled=value!=nil;
+        slider.tag=i+1;
+        slider.continuous=YES;
+        slider.accessibilityLabel=name;
+        [panel addSubview:slider];
     }
-    for (NSView *view in row.subviews) {
-        if (NSMaxX(view.frame) > 516) {
-            view.hidden = YES;
-            [controller.hidden addObject:view];
-        }
-    }
-    NSSlider *slider = [NSSlider sliderWithValue:value.doubleValue minValue:0 maxValue:1 target:controller action:@selector(slide:)];
-    slider.frame = NSMakeRect(526, 0, 380, 30);
-    slider.tag = 90210;
-    slider.continuous = YES;
-    slider.accessibilityLabel = brightness ? @"Screen brightness" : @"Output volume";
-    slider.wantsLayer = YES;
-    [row addSubview:slider];
-
-    NSButton *finish = [NSButton buttonWithTitle:@"Done" target:controller action:@selector(finish:)];
-    finish.frame = NSMakeRect(916, 0, 84, 30);
-    finish.tag = 90210;
-    finish.bezelStyle = NSBezelStyleRounded;
-    finish.wantsLayer = YES;
-    finish.accessibilityLabel = @"Close control slider";
-    [row addSubview:finish];
-
-    if (!brightness && [controller muteValue:nil]) {
-        NSButton *mute = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"speaker.slash.fill" accessibilityDescription:@"Toggle mute"] target:controller action:@selector(mute:)];
-        mute.frame = NSMakeRect(456, 0, 62, 30);
-        mute.tag = 90210;
-        mute.bezelStyle = NSBezelStyleRounded;
-        mute.wantsLayer = YES;
-        mute.accessibilityLabel = @"Toggle output mute";
-        [row addSubview:mute];
-    }
-    objc_setAssociatedObject(row, BarSliderControllerKey, controller, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    mute.target=controller;
+    mute.action=@selector(mute:);
+    [controller displayMute:mute];
 }

@@ -8,7 +8,7 @@ I built this for the moment when one Codex chat is running tests, another has a 
 
 ## What each control does
 
-Tap the three dots to choose **Projects**, **Active** or **Recent**. Active covers conversations updated within 24 hours. Recent follows Codex’s local recency order. Pick a project to see its chats. The bar remembers the last list or project when you switch apps or restart.
+Choose **Projects**, **Active** or **Recent** the first time you open the bar. The bar remembers your choice. Tap the leftmost icon to open Dot in Codex. Hold it to switch lists. Active and Recent cover the past 24 hours. Use Projects to find older chats.
 
 Five chat titles fit at once. Swipe for older threads and tap a title to open it in Codex. Bold text indicates the current conversation when its title matches uniquely.
 
@@ -16,13 +16,15 @@ Hold a conversation for about half a second to open its Touch Bar menu. **Pin** 
 
 Hold a project or conversation to choose **Icon** or **Short name**. The name field opens on your Mac. Save a blank name to restore the original title. **Reset** clears the name and icon and keeps the pin. The helper stores these choices locally by ID. It leaves your Codex sidebar unchanged.
 
-A **hollow circle** means a turn is running. A **green question mark** means input or attention is needed, including an interrupted turn. A **solid dot in your Mac’s accent color** means the turn finished, even if you haven’t read it. No marker means the helper could not establish a state. These indicators come from local events and can lag behind the app.
+A **hollow circle** marks a running turn. A **green question mark** stays until you answer the question or the turn ends. A **solid dot** in your Mac’s accent color marks a completed response you have not read. Open the chat to clear it. Questions come first, then unread responses. Pins keep their order within each group.
+
+Only the first marker turns into an arrow pointing to the next chat. It pulses at two minutes, pulses more strongly at four and shimmers with the title at six. Turn on Reduce Motion to keep the bar still.
 
 Tap the **microphone** to start Codex Dictate. When Codex asks a question, the helper presses the answer field’s own Dictate button through Accessibility. If it cannot identify one answer button, it leaves both drafts alone. Tap the **red waveform** to finish into the draft. Tap the **arrow while recording** to use Transcribe and send. This can submit immediately. Codex decides whether to send or queue. Outside a recording the arrow requires an explicit Queue control.
 
 A short underline marks a thread that is opening. Three dots on the microphone mean a start is pending. Wait for the waveform before speaking. An amber warning means the helper could not confirm recording within three seconds. Check Codex before trying again, since the shortcut toggles recording.
 
-The system controls on the right open brightness, volume and the expanded Control Strip. Switch to another app to restore its usual Touch Bar.
+Tap **Control Center** on the right for brightness, volume, mute and the expanded Control Strip. Tap the X to return to your chats. Switching apps restores the usual Touch Bar.
 
 ## Install from source
 

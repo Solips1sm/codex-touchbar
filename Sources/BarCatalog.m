@@ -1,92 +1,150 @@
 #import <Foundation/Foundation.h>
 #include <sqlite3.h>
 #include <time.h>
+#include <float.h>
 
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 
-// Only keep lifecycle state, pending question IDs and a cursor. Never store message text.
+// Keep lifecycle state and pending question IDs. Never retain message text.
 @interface BarTurn : NSObject {
     ino_t _inode;
     off_t _cursor;
     NSString *_state;
-    NSMutableSet<NSString *> *_questions;
+    NSMutableDictionary<NSString *, NSNumber *> *_questions;
+    NSString *_lastCompletedTurn;
+    NSTimeInterval _lastCompletedAt;
 }
-- (NSString *)read:(const char *)path unread:(BOOL)unread;
+- (NSString *)read:(const char *)path unreadTurn:(NSString *)unreadTurn publishedTurn:(NSString *)publishedTurn since:(NSTimeInterval *)since;
 @end
 
 @implementation BarTurn
-- (void)consume:(const char *)line length:(size_t)n {
-    const char *payload=memmem(line,MIN(n,180),"\"payload\":{",11);
-    if (!payload) return;
-    const char *p=payload+11;
-    size_t len=line+n-p;
-#define PREFIX(s) (len>=sizeof(s)-1 && !memcmp(p,s,sizeof(s)-1))
-    if ((!_state || [_state isEqual:@"Needs attention"]) && (PREFIX("\"type\":\"reasoning\"") || PREFIX("\"type\":\"custom_tool_call\"") || PREFIX("\"type\":\"function_call\"")))
-        _state=@"Working";
-    if (PREFIX("\"type\":\"task_started\"")) {
-        _state=@"Working";
-        [_questions removeAllObjects];
-    } else if (PREFIX("\"type\":\"task_complete\"") || PREFIX("\"type\":\"turn_aborted\"")) {
-        _state=PREFIX("\"type\":\"task_complete\"") ? @"Done" : @"Needs attention";
-        [_questions removeAllObjects];
-    } else if (PREFIX("\"type\":\"error\"")) {
-        _state=@"Needs attention";
-    } else if (PREFIX("\"type\":\"function_call\"") || PREFIX("\"type\":\"message\"") ||
-               (_questions.count && PREFIX("\"type\":\"function_call_output\""))) {
-        BOOL reply=PREFIX("\"type\":\"message\"");
-        if (reply && !memmem(p,MIN(len,1024),"<send_user_message_question_reply>",34)) return;
-        if (!_questions.count && !memmem(p,len,"\"name\":\"request_user_input",26)) return;
-        NSDictionary *v=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:n] options:0 error:nil][@"payload"];
-        NSString *call=v[@"call_id"];
-        if (reply && [v[@"role"] isEqual:@"user"]) {
-            for (NSString *key in _questions.allObjects)
-                if (memmem(p,len,key.UTF8String,strlen(key.UTF8String))) [_questions removeObject:key];
-        } else if ([call isKindOfClass:NSString.class] && call.length) {
-            if ([v[@"name"] isEqual:@"request_user_input_async"]) [_questions addObject:call];
-            if ([v[@"name"] isEqual:@"request_user_input"]) [_questions addObject:[@"sync:" stringByAppendingString:call]];
-            if ([v[@"type"] isEqual:@"function_call_output"]) [_questions removeObject:[@"sync:" stringByAppendingString:call]];
-        }
+- (NSTimeInterval)timestampFor:(NSDictionary *)event payload:(NSDictionary *)payload key:(NSString *)key {
+    id value=payload[key] ?: event[@"timestamp"];
+    if ([value isKindOfClass:NSNumber.class]) return [value doubleValue];
+    if (![value isKindOfClass:NSString.class]) return 0;
+    static NSISO8601DateFormatter *formatter;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ formatter=[NSISO8601DateFormatter new]; formatter.formatOptions=NSISO8601DateFormatWithInternetDateTime | NSISO8601DateFormatWithFractionalSeconds; });
+    NSDate *date=[formatter dateFromString:value];
+    if (!date) {
+        static NSISO8601DateFormatter *plain;
+        static dispatch_once_t plainOnce;
+        dispatch_once(&plainOnce, ^{ plain=[NSISO8601DateFormatter new]; });
+        date=[plain dateFromString:value];
     }
-#undef PREFIX
+    return date.timeIntervalSince1970;
 }
-- (NSString *)read:(const char *)path unread:(BOOL)unread {
+- (void)consumePayload:(NSDictionary *)payload event:(NSDictionary *)event {
+    NSString *type=[payload[@"type"] isKindOfClass:NSString.class] ? payload[@"type"] : nil;
+    if (!type) return;
+    // A card belongs to its turn. Never resurrect an unanswered card from a closed turn.
+    if ([type isEqual:@"task_started"] || [type isEqual:@"task_complete"] ||
+        [type isEqual:@"turn_aborted"] || [type isEqual:@"error"]) [_questions removeAllObjects];
+    if ([type isEqual:@"task_started"]) {
+        _state=@"Working";
+        return;
+    }
+    if ([type isEqual:@"task_complete"]) {
+        _state=@"Done";
+        _lastCompletedTurn=[payload[@"turn_id"] isKindOfClass:NSString.class] ? payload[@"turn_id"] : nil;
+        _lastCompletedAt=[self timestampFor:event payload:payload key:@"completed_at"];
+        return;
+    }
+    if ([type isEqual:@"turn_aborted"] || [type isEqual:@"error"]) {
+        _state=@"Unknown";
+        return;
+    }
+    if ([type isEqual:@"reasoning"] || [type isEqual:@"custom_tool_call"] || [type isEqual:@"function_call"]) {
+        if (![_state isEqual:@"Done"]) _state=@"Working";
+    }
+    if ([type isEqual:@"function_call"] || [type isEqual:@"custom_tool_call"]) {
+        NSString *name=[payload[@"name"] isKindOfClass:NSString.class] ? payload[@"name"] : @"";
+        if (![name isEqual:@"request_user_input_async"] && ![name isEqual:@"request_user_input"]) return;
+        NSString *call=[payload[@"call_id"] isKindOfClass:NSString.class] ? payload[@"call_id"] : payload[@"id"];
+        if (![call isKindOfClass:NSString.class] || !call.length) return;
+        NSTimeInterval started=[self timestampFor:event payload:payload key:@"started_at"];
+        NSString *key=[name isEqual:@"request_user_input"] ? [@"sync:" stringByAppendingString:call] : call;
+        _questions[key]=@(started);
+        return;
+    }
+    if ([type isEqual:@"function_call_output"]) {
+        NSString *call=[payload[@"call_id"] isKindOfClass:NSString.class] ? payload[@"call_id"] : nil;
+        if (call.length) {
+            [_questions removeObjectForKey:[@"sync:" stringByAppendingString:call]];
+            if (_questions[call]) {
+                id result=payload[@"output"];
+                if ([result isKindOfClass:NSString.class])
+                    result=[NSJSONSerialization JSONObjectWithData:[result dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                if (![result isKindOfClass:NSDictionary.class] || ![result[@"accepted"] isEqual:@YES])
+                    [_questions removeObjectForKey:call];
+            }
+        }
+        return;
+    }
+    if (![type isEqual:@"message"] || ![payload[@"role"] isEqual:@"user"] || !_questions.count) return;
+    id content=payload[@"content"];
+    NSData *encoded=[NSJSONSerialization dataWithJSONObject:content ?: @[] options:NSJSONWritingFragmentsAllowed error:nil];
+    if (!encoded || !memmem(encoded.bytes,encoded.length,"<send_user_message_question_reply>",34)) return;
+    NSString *reply=[[NSString alloc] initWithData:encoded encoding:NSUTF8StringEncoding];
+    for (NSString *call in _questions.allKeys) {
+        if ([reply rangeOfString:call].location!=NSNotFound) [_questions removeObjectForKey:call];
+    }
+}
+- (NSString *)read:(const char *)path unreadTurn:(NSString *)unreadTurn publishedTurn:(NSString *)publishedTurn since:(NSTimeInterval *)since {
+    if (since) *since=0;
     struct stat st;
-    if (!path || stat(path,&st) || !S_ISREG(st.st_mode)) return unread ? @"Needs attention":@"Unknown";
+    if (!path || stat(path,&st) || !S_ISREG(st.st_mode)) return @"Unknown";
     if (_inode!=st.st_ino || _cursor>st.st_size) {
-        _state=nil; _cursor=0; _inode=st.st_ino; _questions=[NSMutableSet set];
+        _state=nil; _cursor=0; _inode=st.st_ino; _questions=[NSMutableDictionary dictionary];
+        _lastCompletedTurn=nil; _lastCompletedAt=0;
     }
     if (st.st_size>_cursor) {
         int fd=open(path,O_RDONLY|O_CLOEXEC);
         if (fd<0) return @"Unknown";
-        // Search backwards on first use. Most completed chats end in a small terminal event.
-        off_t start=_cursor ?: MAX(0,st.st_size-32768);
-        NSMutableData *data=[NSMutableData data];
-        while (YES) {
-            off_t end=st.st_size-data.length;
-            size_t count=end-start;
-            NSMutableData *block=[NSMutableData dataWithLength:count];
-            if (pread(fd,block.mutableBytes,count,start)!=(ssize_t)count) { close(fd); return @"Unknown"; }
-            [block appendData:data]; data=block;
-            if (_cursor || !start || data.length>=16*1024*1024 ||
-                memmem(data.bytes,data.length,"\"payload\":{\"type\":\"task_",24) ||
-                memmem(data.bytes,data.length,"\"payload\":{\"type\":\"turn_aborted\"",32)) break;
-            start=MAX(0,start-(off_t)data.length*3);
-        }
+        off_t start=_cursor ?: MAX(0,st.st_size-4*1024*1024);
+        size_t count=(size_t)(st.st_size-start);
+        NSMutableData *data=[NSMutableData dataWithLength:count];
+        if (pread(fd,data.mutableBytes,count,start)!=(ssize_t)count) { close(fd); return @"Unknown"; }
         close(fd);
         const char *base=data.bytes,*end=base+data.length,*line=base;
         while (line<end) {
             const char *nl=memchr(line,'\n',end-line);
             if (!nl) break;
-            if (line!=base || start==_cursor) [self consume:line length:nl-line];
+            size_t lineLength=(size_t)(nl-line);
+            size_t prefixLength=MIN(lineLength,(size_t)240);
+#define HAS(tag) memmem(line,prefixLength,tag,sizeof(tag)-1)
+            BOOL candidate=HAS("\"task_started\"") || HAS("\"task_complete\"") ||
+                HAS("\"turn_aborted\"") || HAS("\"error\"") || HAS("\"function_call\"") ||
+                (HAS("\"custom_tool_call\"") && memmem(line,lineLength,"request_user_input",18)) ||
+                (!_state && (HAS("\"reasoning\"") || HAS("\"custom_tool_call\"") || HAS("\"function_call\""))) ||
+                (_questions.count && (HAS("\"function_call_output\"") || HAS("\"message\"")));
+#undef HAS
+            if ((line!=base || start==_cursor) && candidate) {
+                NSDictionary *root=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:lineLength] options:NSJSONReadingFragmentsAllowed error:nil];
+                NSDictionary *payload=[root isKindOfClass:NSDictionary.class] && [root[@"payload"] isKindOfClass:NSDictionary.class] ? root[@"payload"] : nil;
+                if (payload) [self consumePayload:payload event:root];
+            }
             line=nl+1;
         }
         _cursor=start+(line-base);
     }
-    if (_questions.count) return @"Needs attention";
-    // An unread completed response is still done. Read receipts never override a turn.
-    return _state ?: (unread ? @"Needs attention" : @"Unknown");
+    NSTimeInterval cutoff=[NSDate date].timeIntervalSince1970-86400.0;
+    if (_questions.count) {
+        NSTimeInterval earliest=DBL_MAX;
+        for (NSNumber *value in _questions.allValues) if (value.doubleValue>cutoff) earliest=MIN(earliest,value.doubleValue);
+        if (earliest<DBL_MAX) {
+            if (since) *since=earliest;
+            return @"Question";
+        }
+    }
+    if ([_state isEqual:@"Working"]) return @"Working";
+    if ([_state isEqual:@"Done"] && unreadTurn.length && publishedTurn.length && [_lastCompletedTurn isEqual:publishedTurn] && _lastCompletedAt>cutoff) {
+        if (since) *since=_lastCompletedAt;
+        return @"Done";
+    }
+    return @"Unknown";
 }
 @end
 
@@ -122,22 +180,6 @@ NSDictionary *BarCatalog(void) {
             ? prefs[@"thread-project-assignments"] : @{};
         NSDictionary *customOrders = [prefs[@"sidebar-project-thread-orders"] isKindOfClass:NSDictionary.class]
             ? prefs[@"sidebar-project-thread-orders"] : @{};
-        NSDictionary *readState = [prefs[@"electron-thread-read-state-v1"] isKindOfClass:NSDictionary.class]
-            ? prefs[@"electron-thread-read-state-v1"] : @{};
-
-        NSMutableSet<NSString *> *unread = [NSMutableSet set];
-        NSDictionary *users = [readState[@"unreadByIdentity"] isKindOfClass:NSDictionary.class]
-            ? readState[@"unreadByIdentity"] : @{};
-        for (id hosts in users.allValues) {
-            if (![hosts isKindOfClass:NSDictionary.class]) continue;
-            for (id conversations in [hosts allValues]) {
-                if (![conversations isKindOfClass:NSArray.class]) continue;
-                for (id conversation in conversations) {
-                    if ([conversation isKindOfClass:NSString.class]) [unread addObject:conversation];
-                }
-            }
-        }
-
         NSMutableDictionary<NSString *, NSString *> *namesByProject = [NSMutableDictionary dictionary];
         NSMutableDictionary<NSString *, NSString *> *projectByRoot = [NSMutableDictionary dictionary];
         NSMutableArray<NSString *> *projectIDs = [NSMutableArray array];
@@ -165,10 +207,11 @@ NSDictionary *BarCatalog(void) {
         static NSMutableDictionary<NSString *,BarTurn *> *turns;
         if (!turns) turns=[NSMutableDictionary dictionary];
         NSMutableDictionary *statuses=[NSMutableDictionary dictionary];
+        NSMutableDictionary *since=[NSMutableDictionary dictionary];
         const char *sql =
             "SELECT id,cwd,substr(coalesce(nullif(name,''),title),1,96),updated_at,project_id,rollout_path,"
-            "EXISTS(SELECT 1 FROM thread_read_receipts r WHERE r.thread_id=threads.id AND r.first_unread_turn IS NOT NULL) "
-            "FROM threads WHERE archived=0 AND thread_source='user' "
+            "r.first_unread_turn,r.last_published_turn FROM threads LEFT JOIN thread_read_receipts r ON r.thread_id=threads.id "
+            "WHERE archived=0 AND thread_source='user' "
             "AND attached_thread_parent_id IS NULL "
             "ORDER BY coalesce(recency_at,updated_at) DESC";
         if (sqlite3_open_v2(dbPath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) == SQLITE_OK) {
@@ -198,13 +241,17 @@ NSDictionary *BarCatalog(void) {
                         [projectIDs addObject:projectID];
                     }
                     BarTurn *turn=turns[chatID] ?: (turns[chatID]=[BarTurn new]);
-                    statuses[chatID]=[turn read:(const char *)sqlite3_column_text(statement,5)
-                                        unread:sqlite3_column_int(statement,6) || [unread containsObject:chatID]];
+                    NSTimeInterval started=0;
+                    const unsigned char *first=sqlite3_column_text(statement,6), *last=sqlite3_column_text(statement,7);
+                    statuses[chatID]=updated<=cutoff ? @"Unknown" : [turn read:(const char *)sqlite3_column_text(statement,5)
+                                     unreadTurn:first ? @((const char *)first) : nil
+                                  publishedTurn:last ? @((const char *)last) : nil since:&started];
+                    if (started>0) since[chatID]=@(started);
                     [chats addObject:@{
                         @"id": chatID,
                         @"name": name,
                         @"project": projectID,
-                        @"active": @(updated >= cutoff)
+                        @"active": @(updated > cutoff)
                     }];
                 }
                 sqlite3_finalize(statement);
@@ -222,6 +269,6 @@ NSDictionary *BarCatalog(void) {
             }];
         }
 
-        return @{@"projects": projects, @"chats": chats, @"statuses": statuses};
+        return @{@"projects": projects, @"chats": chats, @"statuses": statuses, @"since": since};
     }
 }
