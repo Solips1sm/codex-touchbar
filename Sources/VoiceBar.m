@@ -130,6 +130,13 @@ static void settle(NSView *view) {
         }
         return;
     }
+    if ([key isEqual:@"dot"] && self.title.length) {
+        NSFont *font=[NSFont systemFontOfSize:10 weight:NSFontWeightHeavy];
+        NSDictionary *style=@{NSFontAttributeName:font,NSForegroundColorAttributeName:fg};
+        NSSize size=[self.title sizeWithAttributes:style];
+        [self.title drawAtPoint:NSMakePoint(round(NSMidX(r)-size.width/2),round(NSMidY(r)-size.height/2)) withAttributes:style];
+        return;
+    }
     if ([key isEqual:@"dot"] && self.image && !self.image.isTemplate) {
         CGFloat side=self.highlighted ? 14 : 16;
         [self.image drawInRect:NSMakeRect(NSMidX(r)-side/2,NSMidY(r)-side/2,side,side)
@@ -173,8 +180,9 @@ static NSUInteger priority(NSString *status) {
     CGFloat wave=.5-.5*cos(phase*2*M_PI);
     CGFloat scale=stage==1 ? 1+.15*wave : stage==2 ? .85+.45*wave : stage==3 ? 1.33 : 1;
     BOOL marked=_status && ![_status isEqual:@"Unknown"];
-    NSRect title=NSOffsetRect(self.bounds,0,self.isFlipped ? 1 : -1);
-    if (marked) title.size.width-=15;
+    NSRect title=_current ? self.bounds : NSOffsetRect(self.bounds,0,self.isFlipped ? 1 : -1);
+    if (marked && _current) title=NSInsetRect(title,15,0);
+    else if (marked) title.size.width-=15;
     if (_pinned && _icon.length) {
         NSRect badge;
         NSDivideRect(title,&badge,&title,12,NSMinXEdge);
@@ -186,7 +194,7 @@ static NSUInteger priority(NSString *status) {
     CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
     if (stage==3) {
         size*=1.33;
-        title.size.width-=3;
+        if (!_current) title.size.width-=3;
         title.origin.y+=1.2*sin(phase*2*M_PI);
         CGContextBeginTransparencyLayer(ctx,NULL);
     }
@@ -264,7 +272,7 @@ static NSUInteger priority(NSString *status) {
     NSTouchBar *_bar;
     NSCustomTouchBarItem *_tray;
     NSView *_row, *_home, *_list, *_panel;
-    BarKey *_controls;
+    BarKey *_controls, *_dot;
     NSScrubber *_strip;
     NSView *_options, *_chatMenu, *_projectMenu;
     NSDictionary *_targetRow;
@@ -366,6 +374,7 @@ static NSUInteger priority(NSString *status) {
     CGFloat third=NSWidth(_home.frame)/3;
     for (int i=0;i<3;i++) [self button:_home x:round(third*i) width:round(third*(i+1))-round(third*i) title:names[i] image:icons[i] action:names[i] label:names[i]];
     BarKey *dot=[self button:_list x:0 width:40 title:@"" image:@"face.smiling" action:@"dot" label:@"Open Dot panel"];
+    _dot=dot;
     dot.image=[NSBundle.mainBundle imageForResource:@"touchbar-dot"] ?: dot.image;
     [dot setAccessibilityHelp:@"Hold for other chat lists"];
     dot.accessibilityCustomActions=@[[[NSAccessibilityCustomAction alloc] initWithName:@"Other chat lists" target:self selector:@selector(listOptions:)]];
@@ -435,7 +444,26 @@ static NSUInteger priority(NSString *status) {
     }
     return YES;
 }
+- (void)updateReminder {
+    BOOL idle=[_catalog[@"idle"] boolValue] && !_starting && !_queue.pending && ![_state[@"recording"] boolValue];
+    if (idle!=(_dot.title.length>0)) {
+        _dot.title=idle ? @"WORK!" : @"";
+        _dot.accessibilityLabel=idle ? @"Work reminder, open Dot panel" : @"Open Dot panel";
+        _dot.needsDisplay=YES;
+    }
+    BOOL animate=idle && _shown && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    if (!animate) { [_dot.layer removeAnimationForKey:@"idlePulse"]; return; }
+    if (![_dot.layer animationForKey:@"idlePulse"]) {
+        // Four complete cycles per second, confined to the lettering on black.
+        CABasicAnimation *pulse=[CABasicAnimation animationWithKeyPath:@"opacity"];
+        pulse.fromValue=@1; pulse.toValue=@.86;
+        pulse.duration=.125; pulse.autoreverses=YES; pulse.repeatCount=HUGE_VALF;
+        pulse.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [_dot.layer addAnimation:pulse forKey:@"idlePulse"];
+    }
+}
 - (void)sync {
+    [self updateReminder];
     BOOL recording=[_state[@"recording"] boolValue];
     BOOL wasRecording=_speak.bezelColor!=nil;
     if (recording) { _starting=NO; _speak.missed=NO; }
@@ -575,6 +603,7 @@ static NSUInteger priority(NSString *status) {
     for (NSUInteger i=0;i<_items.count;i++) [_strip itemViewForItemAtIndex:i].needsDisplay=YES;
 }
 - (void)updateMotion {
+    [self updateReminder];
     BOOL active=_shown && _page && ![self isProject] && [_catalog[@"since"] count] &&
                 !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     if (!active) { [_motion invalidate]; _motion=nil; return; }

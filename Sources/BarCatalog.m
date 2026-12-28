@@ -15,8 +15,10 @@
     NSMutableDictionary<NSString *, NSNumber *> *_questions;
     NSString *_lastCompletedTurn;
     NSTimeInterval _lastCompletedAt;
+    NSTimeInterval _lastUserMessageAt;
 }
 - (NSString *)read:(const char *)path unreadTurn:(NSString *)unreadTurn publishedTurn:(NSString *)publishedTurn since:(NSTimeInterval *)since;
+- (NSTimeInterval)lastUserMessageAt;
 @end
 
 @implementation BarTurn
@@ -83,6 +85,13 @@
         }
         return;
     }
+    // Codex emits UserMessage only for a submitted message, including card replies.
+    if ([event[@"type"] isEqual:@"event_msg"] && ([type isEqual:@"user_message"] ||
+        ([type isEqual:@"item_completed"] && [payload[@"item"] isKindOfClass:NSDictionary.class] &&
+         [payload[@"item"][@"type"] isEqual:@"UserMessage"]))) {
+        _lastUserMessageAt=MAX(_lastUserMessageAt,[self timestampFor:event payload:payload key:@"timestamp"]);
+        return;
+    }
     if (![type isEqual:@"message"] || ![payload[@"role"] isEqual:@"user"] || !_questions.count) return;
     id content=payload[@"content"];
     NSData *encoded=[NSJSONSerialization dataWithJSONObject:content ?: @[] options:NSJSONWritingFragmentsAllowed error:nil];
@@ -98,7 +107,7 @@
     if (!path || stat(path,&st) || !S_ISREG(st.st_mode)) return @"Unknown";
     if (_inode!=st.st_ino || _cursor>st.st_size) {
         _state=nil; _cursor=0; _inode=st.st_ino; _questions=[NSMutableDictionary dictionary];
-        _lastCompletedTurn=nil; _lastCompletedAt=0;
+        _lastCompletedTurn=nil; _lastCompletedAt=0; _lastUserMessageAt=0;
     }
     if (st.st_size>_cursor) {
         int fd=open(path,O_RDONLY|O_CLOEXEC);
@@ -118,6 +127,7 @@
             BOOL candidate=HAS("\"task_started\"") || HAS("\"task_complete\"") ||
                 HAS("\"turn_aborted\"") || HAS("\"error\"") || HAS("\"function_call\"") ||
                 (HAS("\"custom_tool_call\"") && memmem(line,lineLength,"request_user_input",18)) ||
+                HAS("\"UserMessage\"") || HAS("\"user_message\"") ||
                 (!_state && (HAS("\"reasoning\"") || HAS("\"custom_tool_call\"") || HAS("\"function_call\""))) ||
                 (_questions.count && (HAS("\"function_call_output\"") || HAS("\"message\"")));
 #undef HAS
@@ -146,6 +156,7 @@
     }
     return @"Unknown";
 }
+- (NSTimeInterval)lastUserMessageAt { return _lastUserMessageAt; }
 @end
 
 static id ReadJSON(NSString *path) {
@@ -208,26 +219,45 @@ NSDictionary *BarCatalog(void) {
         if (!turns) turns=[NSMutableDictionary dictionary];
         NSMutableDictionary *statuses=[NSMutableDictionary dictionary];
         NSMutableDictionary *since=[NSMutableDictionary dictionary];
+        BOOL idle=NO;
         const char *sql =
             "SELECT id,cwd,substr(coalesce(nullif(name,''),title),1,96),updated_at,project_id,rollout_path,"
-            "r.first_unread_turn,r.last_published_turn FROM threads LEFT JOIN thread_read_receipts r ON r.thread_id=threads.id "
-            "WHERE archived=0 AND thread_source='user' "
-            "AND attached_thread_parent_id IS NULL "
+            "r.first_unread_turn,r.last_published_turn,archived,attached_thread_parent_id FROM threads LEFT JOIN thread_read_receipts r ON r.thread_id=threads.id "
+            "WHERE thread_source='user' AND (archived=0 OR updated_at>unixepoch()-480) "
             "ORDER BY coalesce(recency_at,updated_at) DESC";
         if (sqlite3_open_v2(dbPath.fileSystemRepresentation, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) == SQLITE_OK) {
             sqlite3_busy_timeout(db, 120);
             sqlite3_stmt *statement = NULL;
             if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
-                double cutoff = (double)time(NULL) - 86400.0;
-                while (sqlite3_step(statement) == SQLITE_ROW) {
+                double now=NSDate.date.timeIntervalSince1970, cutoff=now-86400;
+                idle=YES;
+                int result;
+                while ((result=sqlite3_step(statement)) == SQLITE_ROW) {
                     const unsigned char *rawID = sqlite3_column_text(statement, 0);
                     if (!rawID) continue;
                     NSString *chatID = [NSString stringWithUTF8String:(const char *)rawID];
+                    double updated=sqlite3_column_double(statement,3);
+                    BOOL archived=sqlite3_column_int(statement,8)!=0;
+                    BOOL side=sqlite3_column_type(statement,9)!=SQLITE_NULL;
+                    NSString *state=@"Unknown";
+                    NSTimeInterval started=0;
+                    if (updated>cutoff) {
+                        BarTurn *turn=turns[chatID] ?: (turns[chatID]=[BarTurn new]);
+                        const unsigned char *first=sqlite3_column_text(statement,6), *last=sqlite3_column_text(statement,7);
+                        state=[turn read:(const char *)sqlite3_column_text(statement,5)
+                              unreadTurn:first ? @((const char *)first) : nil
+                           publishedTurn:last ? @((const char *)last) : nil since:&started];
+                        if (turn.lastUserMessageAt>now-480 || (!archived &&
+                            ([state isEqual:@"Working"] || [state isEqual:@"Question"]))) idle=NO;
+                    }
+                    // Count messages in side chats without adding them to the main scrubber.
+                    if (archived || side) continue;
+                    statuses[chatID]=state;
+                    if (started>0) since[chatID]=@(started);
                     const unsigned char *rawCWD = sqlite3_column_text(statement, 1);
                     NSString *cwd = rawCWD ? [NSString stringWithUTF8String:(const char *)rawCWD] : @"";
                     const unsigned char *rawName = sqlite3_column_text(statement, 2);
                     NSString *name = rawName ? [NSString stringWithUTF8String:(const char *)rawName] : @"Untitled";
-                    double updated = sqlite3_column_double(statement, 3);
                     const unsigned char *rawProject = sqlite3_column_text(statement, 4);
                     NSString *dbProject = rawProject ? [NSString stringWithUTF8String:(const char *)rawProject] : @"";
                     NSDictionary *assignment = [assignments[chatID] isKindOfClass:NSDictionary.class] ? assignments[chatID] : @{};
@@ -240,13 +270,6 @@ NSDictionary *BarCatalog(void) {
                         namesByProject[projectID] = cwd.lastPathComponent.length ? cwd.lastPathComponent : @"Other";
                         [projectIDs addObject:projectID];
                     }
-                    BarTurn *turn=turns[chatID] ?: (turns[chatID]=[BarTurn new]);
-                    NSTimeInterval started=0;
-                    const unsigned char *first=sqlite3_column_text(statement,6), *last=sqlite3_column_text(statement,7);
-                    statuses[chatID]=updated<=cutoff ? @"Unknown" : [turn read:(const char *)sqlite3_column_text(statement,5)
-                                     unreadTurn:first ? @((const char *)first) : nil
-                                  publishedTurn:last ? @((const char *)last) : nil since:&started];
-                    if (started>0) since[chatID]=@(started);
                     [chats addObject:@{
                         @"id": chatID,
                         @"name": name,
@@ -254,6 +277,7 @@ NSDictionary *BarCatalog(void) {
                         @"active": @(updated > cutoff)
                     }];
                 }
+                if (result!=SQLITE_DONE) idle=NO;
                 sqlite3_finalize(statement);
             }
             sqlite3_close(db);
@@ -269,6 +293,6 @@ NSDictionary *BarCatalog(void) {
             }];
         }
 
-        return @{@"projects": projects, @"chats": chats, @"statuses": statuses, @"since": since};
+        return @{@"projects": projects, @"chats": chats, @"statuses": statuses, @"since": since, @"idle": @(idle)};
     }
 }

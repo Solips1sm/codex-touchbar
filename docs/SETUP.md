@@ -20,6 +20,8 @@ A **hollow circle** marks a running turn. A **green question mark** stays until 
 
 Only the first marker turns into an arrow pointing to the next chat. It pulses at two minutes, pulses more strongly at four and shimmers with the title at six. Turn on Reduce Motion to keep the bar still.
 
+After eight minutes without a message from you, **WORK!** appears in the Dot button if no chat is running or waiting for an answer. It pulses four times per second. You can still tap it to open Dot.
+
 Tap the **microphone** to start Codex Dictate. When Codex asks a question, the helper presses the answer field’s own Dictate button through Accessibility. If it cannot identify one answer button, it leaves both drafts alone. Tap the **red waveform** to finish into the draft. Tap the **arrow while recording** to use Transcribe and send. This can submit immediately. Codex decides whether to send or queue. Outside a recording the arrow requires an explicit Queue control.
 
 A short underline marks a thread that is opening. Three dots on the microphone mean a start is pending. Wait for the waveform before speaking. An amber warning means the helper could not confirm recording within three seconds. Check Codex before trying again, since the shortcut toggles recording.
