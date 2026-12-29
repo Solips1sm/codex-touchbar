@@ -4,6 +4,7 @@
 #import <dlfcn.h>
 #import <sys/stat.h>
 
+extern void UpdateKeyboardPulse(BOOL eligible);
 extern NSDictionary *BarCatalog(void);
 extern void BarSystemControls(NSView *, NSButton *);
 
@@ -131,7 +132,8 @@ static void settle(NSView *view) {
         return;
     }
     if ([key isEqual:@"dot"] && self.title.length) {
-        NSFont *font=[NSFont systemFontOfSize:10 weight:NSFontWeightHeavy];
+        fg=self.highlighted ? NSColor.whiteColor : ink(0xffce32);
+        NSFont *font=[NSFont systemFontOfSize:10 weight:NSFontWeightBlack];
         NSDictionary *style=@{NSFontAttributeName:font,NSForegroundColorAttributeName:fg};
         NSSize size=[self.title sizeWithAttributes:style];
         [self.title drawAtPoint:NSMakePoint(round(NSMidX(r)-size.width/2),round(NSMidY(r)-size.height/2)) withAttributes:style];
@@ -143,7 +145,7 @@ static void settle(NSView *view) {
                       fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
         return;
     }
-    NSImage *glyph=_missed ? symbol(@"exclamationmark.circle") : _pending ? symbol(@"ellipsis") : self.image;
+    NSImage *glyph=speak && !self.enabled && !_pending && !chosen && !_missed ? symbol(@"mic.slash.fill") : _missed ? symbol(@"exclamationmark.circle") : _pending ? symbol(@"ellipsis") : self.image;
     legend(r,self.title,glyph,arrow ? 21 : speak ? 19 : [key isEqual:@"controls"] ? 18 : [key isEqual:@"expand"] ? 12:15,fg,
            [NSFont systemFontOfSize:[NSFont systemFontSizeForControlSize:NSControlSizeMini] weight:NSFontWeightSemibold]);
 }
@@ -176,9 +178,11 @@ static NSUInteger priority(NSString *status) {
     double age=_attentionSince ? NSDate.date.timeIntervalSince1970-_attentionSince : -1;
     int stage=(age<120 || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) ? 0 :
               age<240 ? 1 : age<360 ? 2 : 3;
-    double phase=fmod(now()/(stage==1 ? 2.3 : stage==2 ? 1.55 : 2.),1.);
+    double phase=fmod(now()/(stage==1 ? 1.45 : stage==2 ? 1.12 : .96),1.);
     CGFloat wave=.5-.5*cos(phase*2*M_PI);
-    CGFloat scale=stage==1 ? 1+.15*wave : stage==2 ? .85+.45*wave : stage==3 ? 1.33 : 1;
+    CGFloat kick=pow(wave,3);
+    CGFloat scale=stage==1 ? 1+.48*kick : stage==2 ? .96+.89*kick : stage==3 ? 1.13+1.02*kick : 1;
+    if ([_status isEqual:@"Question"]) scale=MIN(1.48,scale);
     BOOL marked=_status && ![_status isEqual:@"Unknown"];
     NSRect title=_current ? self.bounds : NSOffsetRect(self.bounds,0,self.isFlipped ? 1 : -1);
     if (marked && _current) title=NSInsetRect(title,15,0);
@@ -193,9 +197,9 @@ static NSUInteger priority(NSString *status) {
     CGFloat size=[NSFont systemFontSizeForControlSize:NSControlSizeMini];
     CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
     if (stage==3) {
-        size*=1.33;
+        size*=1.21+.12*wave;
         if (!_current) title.size.width-=3;
-        title.origin.y+=1.2*sin(phase*2*M_PI);
+        title.origin.y+=1.7*sin(phase*2*M_PI);
         CGContextBeginTransparencyLayer(ctx,NULL);
     }
     legend(title,_text,symbol(_icon ?: (_pinned ? @"pin.fill" : nil)),11,fg,
@@ -203,7 +207,7 @@ static NSUInteger priority(NSString *status) {
     if (stage==3) {
         CGContextSetBlendMode(ctx,kCGBlendModeSourceAtop);
         CGFloat x=NSMinX(title)-32+phase*(NSWidth(title)+64);
-        NSColor *tint=[accent blendedColorWithFraction:.32 ofColor:NSColor.whiteColor];
+        NSColor *tint=[accent blendedColorWithFraction:.12 ofColor:NSColor.whiteColor];
         NSGradient *shine=[[NSGradient alloc] initWithColors:@[fg,tint,NSColor.whiteColor,tint,fg]];
         [shine drawFromPoint:NSMakePoint(x-28,8) toPoint:NSMakePoint(x+28,22) options:0];
         CGContextEndTransparencyLayer(ctx);
@@ -216,6 +220,13 @@ static NSUInteger priority(NSString *status) {
     if (!marked) return;
     // Same optical center for every state, independent of title weight and width.
     CGFloat x=NSMaxX(self.bounds)-9, y=NSMidY(self.bounds);
+    if (stage && !_pending) {
+        CGFloat radius=4+4*wave;
+        [[accent colorWithAlphaComponent:(.18+.12*stage)*(1-wave)] setStroke];
+        NSBezierPath *pulse=[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x-radius,y-radius,2*radius,2*radius)];
+        pulse.lineWidth=1.25;
+        [pulse stroke];
+    }
     if (_linked && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
         // The round stroke starts as the dot. Extend the shaft before unfolding its tip.
         double t=fabs(fmod(now(),4.)-2.);
@@ -268,12 +279,75 @@ static NSUInteger priority(NSString *status) {
 - (void)setHighlighted:(BOOL)highlighted { [super setHighlighted:highlighted]; self.needsDisplay=YES; }
 @end
 
+static const double rootStart=150;
+
+// Stable pixel locations. Only brightness changes once a branch is revealed.
+static void drawRoots(Entry *lead, CGFloat x, NSSize size) {
+    if (!lead.attentionSince || lead.pending || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
+    double age=NSDate.date.timeIntervalSince1970-lead.attentionSince;
+    if (age<rootStart || priority(lead.status)>=3) return;
+    CGFloat reach=MIN(size.width*.5,size.width-x)*MAX(0,MIN(1,(age-rootStart-30)/180));
+    CGFloat mid=size.height*.5;
+    NSColor *accent=[lead.status isEqual:@"Question"] ? ink(0x40e780) : NSColor.controlAccentColor;
+    CGContextRef c=NSGraphicsContext.currentContext.CGContext;
+    CGContextSaveGState(c);
+    CGContextSetFillColorWithColor(c,accent.CGColor);
+    double clock=now();
+    uint32_t seed=137;
+    CGFloat front=MIN(x+9,12+x*(age-rootStart)/30);
+    for (int i=0;i<195;i++) {
+        seed=seed*1664525u+1013904223u;
+        CGFloat px=1+(x+7)*(seed&65535)/65536.;
+        CGFloat py=1+(size.height-2)*(seed>>16)/65536.;
+        if (px>front) continue;
+        CGFloat flicker=.61+.39*sin(clock*(5+i%13)+seed*.003);
+        CGFloat r=i%9 ? .56 : .96;
+        CGFloat density=fabs(py-mid)<7 ? .36 : .89;
+        CGContextSetAlpha(c,density*flicker*MIN(1,(front-px)/4));
+        CGContextFillRect(c,CGRectMake(round(px*2)*.5-r,round(py*2)*.5-r,2*r,2*r));
+    }
+    for (int side=-1;side<=1;side+=2) {
+        for (int branch=0;branch<7;branch++) {
+            CGFloat start=branch ? 8+32*(branch-1)+side*3 : 0;
+            CGFloat length=branch ? 42+branch*13+side*6 : size.width*.5;
+            for (CGFloat j=0;j<length && start+j<reach;j+=branch ? 4.7 : 2.8) {
+                CGFloat d=start+j,t=j/length;
+                CGFloat y=11.3+1.14*sin(d*.047+side*.4);
+                if (branch) y+=((branch%2 ? 8.6 : 14.25)-y)*(2*t-t*t);
+                double phase=d*17.53+side*branch*41.7;
+                CGFloat r=.71+.28*sin(phase);
+                CGFloat flicker=.64+.36*sin(clock*(10+6*cos(phase))+phase);
+                CGContextSetAlpha(c,flicker*(1-.45*t)*MIN(1,(reach-d)/6));
+                CGContextFillRect(c,CGRectMake(x+d-r,mid+side*y-r,2*r,2*r));
+            }
+        }
+    }
+    CGContextRestoreGState(c);
+}
+
+@interface RootFlow : NSView
+@property(weak) NSScrubber *strip;
+@end
+@implementation RootFlow
+- (NSView *)hitTest:(NSPoint)p { return nil; }
+- (void)drawRect:(NSRect)dirty {
+    NSRectFillUsingOperation(dirty,NSCompositingOperationClear);
+    if (!_strip.numberOfItems) return;
+    Entry *lead=(Entry *)[_strip itemViewForItemAtIndex:0];
+    if (!lead.superview) return;
+    NSRect cell=[self convertRect:lead.bounds fromView:lead];
+    if (NSMinX(cell)<-.5) return;
+    drawRoots(lead,NSMaxX(cell)-9,self.bounds.size);
+}
+@end
+
 @interface VoiceBar : NSObject <NSApplicationDelegate,NSTouchBarDelegate,NSScrubberDataSource,NSScrubberFlowLayoutDelegate,NSGestureRecognizerDelegate> {
     NSTouchBar *_bar;
     NSCustomTouchBarItem *_tray;
     NSView *_row, *_home, *_list, *_panel;
     BarKey *_controls, *_dot;
     NSScrubber *_strip;
+    RootFlow *_roots;
     NSView *_options, *_chatMenu, *_projectMenu;
     NSDictionary *_targetRow;
     NSMutableArray *_pins;
@@ -307,6 +381,9 @@ static NSUInteger priority(NSString *status) {
     [b setAccessibilityLabel:label];
     [parent addSubview:b];
     return b;
+}
+- (void)applicationWillTerminate:(NSNotification *)note {
+    UpdateKeyboardPulse(NO);
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     appURL=[NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundle] ?: [NSURL fileURLWithPath:@"/Applications/ChatGPT.app"];
@@ -404,6 +481,11 @@ static NSUInteger priority(NSString *status) {
     [_strip addGestureRecognizer:hold];
     _strip.delegate=self; _strip.dataSource=self;
     _strip.wantsLayer=YES; [_list addSubview:_strip];
+    _roots=[[RootFlow alloc] initWithFrame:_strip.frame];
+    _roots.strip=_strip;
+    _roots.hidden=YES;
+    [_roots setAccessibilityElement:NO];
+    [_list addSubview:_roots];
     _speak=[self button:_row x:622 width:166 title:@"" image:@"mic.fill" action:@"speak" label:@"Speak in Codex"];
     _queue=[self button:_row x:792 width:166 title:@"" image:@"arrow.up" action:@"queue" label:@"Send or queue message"];
     _queue.image=[_queue.image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:21 weight:NSFontWeightSemibold]];
@@ -452,14 +534,20 @@ static NSUInteger priority(NSString *status) {
         _dot.needsDisplay=YES;
     }
     BOOL animate=idle && _shown && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-    if (!animate) { [_dot.layer removeAnimationForKey:@"idlePulse"]; return; }
+    if (!animate) { [_dot.layer removeAnimationForKey:@"idlePulse"]; [_dot.layer removeAnimationForKey:@"idleScale"]; return; }
     if (![_dot.layer animationForKey:@"idlePulse"]) {
         // Four complete cycles per second, confined to the lettering on black.
         CABasicAnimation *pulse=[CABasicAnimation animationWithKeyPath:@"opacity"];
-        pulse.fromValue=@1; pulse.toValue=@.86;
+        pulse.fromValue=@1; pulse.toValue=@.80;
         pulse.duration=.125; pulse.autoreverses=YES; pulse.repeatCount=HUGE_VALF;
         pulse.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
         [_dot.layer addAnimation:pulse forKey:@"idlePulse"];
+        CAKeyframeAnimation *pop=[CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
+        pop.values=@[@1,@.88,@1.04,@.94,@1,@1];
+        pop.keyTimes=@[@0,@.12,@.24,@.38,@.53,@1];
+        pop.calculationMode=kCAAnimationCubic;
+        pop.duration=1.6; pop.repeatCount=HUGE_VALF;
+        [_dot.layer addAnimation:pop forKey:@"idleScale"];
     }
 }
 - (void)sync {
@@ -512,6 +600,8 @@ static NSUInteger priority(NSString *status) {
                     @autoreleasepool {
                         NSDictionary *catalog=BarCatalog();
                         dispatch_async(dispatch_get_main_queue(),^{
+                            UpdateKeyboardPulse([catalog[@"keyboardIdle"] boolValue] && !self->_starting &&
+                                !self->_queue.pending && ![self->_state[@"recording"] boolValue] && [self->_state[@"canDictate"] boolValue]);
                             if (![catalog isEqual:self->_catalog] && [catalog[@"chats"] count]) {
                                 BOOL initial=!self->_catalog;
                                 self->_stale=YES;
@@ -606,10 +696,15 @@ static NSUInteger priority(NSString *status) {
     [self updateReminder];
     BOOL active=_shown && _page && ![self isProject] && [_catalog[@"since"] count] &&
                 !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-    if (!active) { [_motion invalidate]; _motion=nil; return; }
+    if (!active) { _roots.hidden=YES; [_motion invalidate]; _motion=nil; return; }
     if (_motion) return;
     _motion=[NSTimer scheduledTimerWithTimeInterval:1./30 repeats:YES block:^(NSTimer * __unused timer) {
-        if (self->_options || self->_editing || self->_tracking) return;
+        BOOL paused=self->_options || self->_editing || self->_tracking || self->_away;
+        Entry *first=paused || !self->_strip.numberOfItems ? nil : (Entry *)[self->_strip itemViewForItemAtIndex:0];
+        BOOL flowing=first.attentionSince && NSDate.date.timeIntervalSince1970-first.attentionSince>=rootStart;
+        if (self->_roots.hidden==flowing) self->_roots.hidden=!flowing;
+        if (flowing) self->_roots.needsDisplay=YES;
+        if (paused) return;
         NSRange range=self->_visible.length ? self->_visible : NSMakeRange(0,5);
         for (NSUInteger i=range.location;i<MIN(NSMaxRange(range),self->_items.count);i++) {
             Entry *entry=(Entry *)[self->_strip itemViewForItemAtIndex:i];
@@ -686,7 +781,7 @@ static NSUInteger priority(NSString *status) {
         NSLog(@"list %@ items=%lu layout_ms=%.2f next_turn_ms=%.2f",[page isEqual:@"Recent"]?@"recent":@"other",(unsigned long)rows.count,(layout-start)*1000,(now()-start)*1000);
     });
 }
-- (void)didBeginInteractingWithScrubber:(NSScrubber *)s { _tracking=YES; }
+- (void)didBeginInteractingWithScrubber:(NSScrubber *)s { _tracking=YES; _roots.hidden=YES; }
 - (void)didFinishInteractingWithScrubber:(NSScrubber *)s { _tracking=NO; }
 - (void)didCancelInteractingWithScrubber:(NSScrubber *)s { _tracking=NO; }
 - (void)scrubber:(NSScrubber *)s didChangeVisibleRange:(NSRange)range { _visible=range; _away=range.location>0; [self updateSelection]; }

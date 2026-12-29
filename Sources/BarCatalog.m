@@ -71,7 +71,7 @@
         _questions[key]=@(started);
         return;
     }
-    if ([type isEqual:@"function_call_output"]) {
+    if ([type isEqual:@"function_call_output"] || [type isEqual:@"custom_tool_call_output"]) {
         NSString *call=[payload[@"call_id"] isKindOfClass:NSString.class] ? payload[@"call_id"] : nil;
         if (call.length) {
             [_questions removeObjectForKey:[@"sync:" stringByAppendingString:call]];
@@ -85,21 +85,43 @@
         }
         return;
     }
-    // Codex emits UserMessage only for a submitted message, including card replies.
-    if ([event[@"type"] isEqual:@"event_msg"] && ([type isEqual:@"user_message"] ||
+    // A new submitted prompt supersedes earlier async cards in a long running
+    // turn. A structured reply only resolves the named card. Never age out
+    // a card because the agent kept working or the user merely opened it.
+    BOOL submitted=[event[@"type"] isEqual:@"event_msg"] && ([type isEqual:@"user_message"] ||
         ([type isEqual:@"item_completed"] && [payload[@"item"] isKindOfClass:NSDictionary.class] &&
-         [payload[@"item"][@"type"] isEqual:@"UserMessage"]))) {
+         [payload[@"item"][@"type"] isEqual:@"UserMessage"]));
+    if (submitted)
         _lastUserMessageAt=MAX(_lastUserMessageAt,[self timestampFor:event payload:payload key:@"timestamp"]);
+    if (!_questions.count || (!submitted && !([type isEqual:@"message"] && [payload[@"role"] isEqual:@"user"]))) return;
+    id content=[type isEqual:@"item_completed"] ? payload[@"item"][@"content"] :
+               [type isEqual:@"user_message"] ? payload[@"message"] : payload[@"content"];
+    if (!content) return;
+    NSArray *parts=[content isKindOfClass:NSArray.class] ? content : @[content];
+    for (id part in parts) {
+        id text=[part isKindOfClass:NSDictionary.class] ? part[@"text"] : part;
+        if (![text isKindOfClass:NSString.class]) continue;
+        NSString *open=@"<send_user_message_question_reply>";
+        NSRange start=[text rangeOfString:open];
+        if (start.location==NSNotFound) continue;
+        NSString *body=[text substringFromIndex:NSMaxRange(start)];
+        NSRange end=[body rangeOfString:@"</send_user_message_question_reply>"];
+        if (end.location==NSNotFound) return;
+        NSData *data=[[body substringToIndex:end.location] dataUsingEncoding:NSUTF8StringEncoding];
+        id replies=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([replies isKindOfClass:NSDictionary.class]) replies=@[replies];
+        if (![replies isKindOfClass:NSArray.class]) return;
+        for (id reply in replies) {
+            id key=[reply isKindOfClass:NSDictionary.class] ? reply[@"questionItemId"] : nil;
+            if (![key isKindOfClass:NSString.class]) continue;
+            id ids=[NSJSONSerialization JSONObjectWithData:[key dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            if ([ids isKindOfClass:NSArray.class] && [ids count]>=2 && [ids[0] isEqual:@"request_user_input_async"])
+                [_questions removeObjectForKey:ids[1]];
+        }
         return;
     }
-    if (![type isEqual:@"message"] || ![payload[@"role"] isEqual:@"user"] || !_questions.count) return;
-    id content=payload[@"content"];
-    NSData *encoded=[NSJSONSerialization dataWithJSONObject:content ?: @[] options:NSJSONWritingFragmentsAllowed error:nil];
-    if (!encoded || !memmem(encoded.bytes,encoded.length,"<send_user_message_question_reply>",34)) return;
-    NSString *reply=[[NSString alloc] initWithData:encoded encoding:NSUTF8StringEncoding];
-    for (NSString *call in _questions.allKeys) {
-        if ([reply rangeOfString:call].location!=NSNotFound) [_questions removeObjectForKey:call];
-    }
+    if (submitted) for (NSString *key in _questions.allKeys)
+        if (![key hasPrefix:@"sync:"]) [_questions removeObjectForKey:key];
 }
 - (NSString *)read:(const char *)path unreadTurn:(NSString *)unreadTurn publishedTurn:(NSString *)publishedTurn since:(NSTimeInterval *)since {
     if (since) *since=0;
@@ -122,14 +144,14 @@
             const char *nl=memchr(line,'\n',end-line);
             if (!nl) break;
             size_t lineLength=(size_t)(nl-line);
-            size_t prefixLength=MIN(lineLength,(size_t)240);
+            size_t prefixLength=MIN(lineLength,(size_t)384);
 #define HAS(tag) memmem(line,prefixLength,tag,sizeof(tag)-1)
             BOOL candidate=HAS("\"task_started\"") || HAS("\"task_complete\"") ||
                 HAS("\"turn_aborted\"") || HAS("\"error\"") || HAS("\"function_call\"") ||
                 (HAS("\"custom_tool_call\"") && memmem(line,lineLength,"request_user_input",18)) ||
                 HAS("\"UserMessage\"") || HAS("\"user_message\"") ||
                 (!_state && (HAS("\"reasoning\"") || HAS("\"custom_tool_call\"") || HAS("\"function_call\""))) ||
-                (_questions.count && (HAS("\"function_call_output\"") || HAS("\"message\"")));
+                (_questions.count && (HAS("\"function_call_output\"") || HAS("\"custom_tool_call_output\"") || HAS("\"message\"")));
 #undef HAS
             if ((line!=base || start==_cursor) && candidate) {
                 NSDictionary *root=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:line length:lineLength] options:NSJSONReadingFragmentsAllowed error:nil];
@@ -219,7 +241,7 @@ NSDictionary *BarCatalog(void) {
         if (!turns) turns=[NSMutableDictionary dictionary];
         NSMutableDictionary *statuses=[NSMutableDictionary dictionary];
         NSMutableDictionary *since=[NSMutableDictionary dictionary];
-        BOOL idle=NO;
+        BOOL idle=NO, keyboardIdle=NO;
         const char *sql =
             "SELECT id,cwd,substr(coalesce(nullif(name,''),title),1,96),updated_at,project_id,rollout_path,"
             "r.first_unread_turn,r.last_published_turn,archived,attached_thread_parent_id FROM threads LEFT JOIN thread_read_receipts r ON r.thread_id=threads.id "
@@ -230,7 +252,7 @@ NSDictionary *BarCatalog(void) {
             sqlite3_stmt *statement = NULL;
             if (sqlite3_prepare_v2(db, sql, -1, &statement, NULL) == SQLITE_OK) {
                 double now=NSDate.date.timeIntervalSince1970, cutoff=now-86400;
-                idle=YES;
+                idle=keyboardIdle=YES;
                 int result;
                 while ((result=sqlite3_step(statement)) == SQLITE_ROW) {
                     const unsigned char *rawID = sqlite3_column_text(statement, 0);
@@ -247,8 +269,10 @@ NSDictionary *BarCatalog(void) {
                         state=[turn read:(const char *)sqlite3_column_text(statement,5)
                               unreadTurn:first ? @((const char *)first) : nil
                            publishedTurn:last ? @((const char *)last) : nil since:&started];
-                        if (turn.lastUserMessageAt>now-480 || (!archived &&
-                            ([state isEqual:@"Working"] || [state isEqual:@"Question"]))) idle=NO;
+                        if (turn.lastUserMessageAt>now-240) keyboardIdle=NO;
+                        if (turn.lastUserMessageAt>now-480) idle=NO;
+                        if (!archived &&
+                            ([state isEqual:@"Working"] || [state isEqual:@"Question"])) idle=keyboardIdle=NO;
                     }
                     // Count messages in side chats without adding them to the main scrubber.
                     if (archived || side) continue;
@@ -277,7 +301,7 @@ NSDictionary *BarCatalog(void) {
                         @"active": @(updated > cutoff)
                     }];
                 }
-                if (result!=SQLITE_DONE) idle=NO;
+                if (result!=SQLITE_DONE) idle=keyboardIdle=NO;
                 sqlite3_finalize(statement);
             }
             sqlite3_close(db);
@@ -293,6 +317,6 @@ NSDictionary *BarCatalog(void) {
             }];
         }
 
-        return @{@"projects": projects, @"chats": chats, @"statuses": statuses, @"since": since, @"idle": @(idle)};
+        return @{@"projects": projects, @"chats": chats, @"statuses": statuses, @"since": since, @"idle": @(idle), @"keyboardIdle": @(keyboardIdle)};
     }
 }

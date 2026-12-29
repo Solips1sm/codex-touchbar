@@ -4,7 +4,7 @@ I built this for the moment when one Codex chat is running tests, another has a 
 
 [![Codex Touch Bar with five chats, status indicators, microphone and send controls](hero.png)](demo.mp4)
 
-[Watch the 25 second silent demo](demo.mp4). The demo uses native AppKit renders with example conversations and microphone levels.
+[Watch the 20 second silent demo](demo.mp4). The demo uses native AppKit renders with example conversations and microphone levels. The waiting animations and idle reminder are accelerated.
 
 ## What each control does
 
@@ -16,11 +16,13 @@ Hold a conversation for about half a second to open its Touch Bar menu. **Pin** 
 
 Hold a project or conversation to choose **Icon** or **Short name**. The name field opens on your Mac. Save a blank name to restore the original title. **Reset** clears the name and icon and keeps the pin. The helper stores these choices locally by ID. It leaves your Codex sidebar unchanged.
 
-A **hollow circle** marks a running turn. A **green question mark** stays until you answer the question or the turn ends. A **solid dot** in your Mac’s accent color marks a completed response you have not read. Open the chat to clear it. Questions come first, then unread responses. Pins keep their order within each group.
+A **hollow circle** marks a running turn. A **green question mark** marks a pending question. Answering a card clears that card. A new prompt supersedes earlier asynchronous questions, and ending a turn clears its questions. A **solid dot** in your Mac’s accent color marks a completed response you have not read. Open the chat to clear it. Questions come first, then unread responses. Pins keep their order within each group.
 
-Only the first marker turns into an arrow pointing to the next chat. It pulses at two minutes, pulses more strongly at four and shimmers with the title at six. Turn on Reduce Motion to keep the bar still.
+Only the first marker turns into an arrow pointing to the next chat. It pulses at two minutes. At two and a half minutes, pixels flicker in place across the first chat and spread above and below its neighbors. The pulse strengthens at four minutes. At six minutes, the title shimmers and the trails reach half the chat strip. Turn on Reduce Motion to keep the bar still.
 
-After eight minutes without a message from you, **WORK!** appears in the Dot button if no chat is running or waiting for an answer. It pulses four times per second. You can still tap it to open Dot.
+Between 1 PM and 8 PM local time, the keyboard backlight on your MacBook briefly dims and returns every 1.35 seconds after four minutes without a submitted prompt when no open chat is running or waiting and dictation is available. The lid must be open and both the display and keyboard must already be lit. Reduce Motion disables this effect. The helper uses the private CoreBrightness framework.
+
+After eight minutes without a message from you, **WORK!** appears in the Dot button if no open chat is running or waiting for an answer. It pulses four times per second. You can still tap it to open Dot.
 
 Tap the **microphone** to start Codex Dictate. When Codex asks a question, the helper presses the answer field’s own Dictate button through Accessibility. If it cannot identify one answer button, it leaves both drafts alone. Tap the **red waveform** to finish into the draft. Tap the **arrow while recording** to use Transcribe and send. This can submit immediately. Codex decides whether to send or queue. Outside a recording the arrow requires an explicit Queue control.
 

@@ -10,7 +10,7 @@ xcrun --sdk macosx clang -O2 -fobjc-arc -fblocks -Wall -Wextra \
   Sources/*.m \
   -framework AppKit -framework ApplicationServices -framework AVFoundation \
   -framework AudioToolbox -framework CoreAudio -framework CoreGraphics \
-  -framework QuartzCore -framework Carbon -lsqlite3 \
+  -framework IOKit -framework QuartzCore -framework Carbon -lsqlite3 \
   -o "$out/Contents/MacOS/CodexTouchBar"
 identity="${CODE_SIGN_IDENTITY:--}"
 codesign --force --sign "$identity" --entitlements Resources/Entitlements.plist --options runtime --timestamp=none "$out"
