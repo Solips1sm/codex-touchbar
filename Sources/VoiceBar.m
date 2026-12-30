@@ -4,6 +4,8 @@
 #import <dlfcn.h>
 #import <sys/stat.h>
 
+extern void UpdateCapsPulse(BOOL waiting);
+extern void StopCapsPulse(void);
 extern void UpdateKeyboardPulse(BOOL eligible);
 extern NSDictionary *BarCatalog(void);
 extern void BarSystemControls(NSView *, NSButton *);
@@ -85,6 +87,27 @@ static void legend(NSRect box,NSString *title,NSImage *icon,CGFloat side,NSColor
     if (title.length) [title drawInRect:NSMakeRect(x+lead,round(NSMidY(box)-size.height/2),width,ceil(size.height)+1) withAttributes:style];
 }
 
+// The highlight brightens symmetrically inside the glyphs. Its center
+// and the text layout stay fixed throughout the pulse.
+static void pulseText(NSRect box, NSColor *accent, CGFloat strength, double wave, void (^paint)(void)) {
+    if (!strength) { paint(); return; }
+    CGContextRef c=NSGraphicsContext.currentContext.CGContext;
+    CGFloat zoom=1-.095*strength*(1-wave);
+    CGFloat cx=NSMidX(box), cy=NSMidY(box);
+    CGContextSaveGState(c);
+    CGContextConcatCTM(c,CGAffineTransformMake(zoom,0,0,zoom,cx*(1-zoom),cy*(1-zoom)));
+    CGContextSetAlpha(c,1-strength*.08*(1-cos(now()*8*M_PI)));
+    CGContextBeginTransparencyLayer(c,NULL);
+    paint();
+    CGContextSetBlendMode(c,kCGBlendModeSourceAtop);
+    CGContextSetAlpha(c,strength*wave*wave);
+    NSColor *light=[accent blendedColorWithFraction:.24 ofColor:NSColor.whiteColor];
+    NSGradient *shine=[[NSGradient alloc] initWithColors:@[accent,light,NSColor.whiteColor,light,accent]];
+    [shine drawFromPoint:NSMakePoint(NSMinX(box),cy) toPoint:NSMakePoint(NSMaxX(box),cy) options:0];
+    CGContextEndTransparencyLayer(c);
+    CGContextRestoreGState(c);
+}
+
 // Animate the presentation only. Hit targets and the scrubber stay still.
 static void settle(NSView *view) {
     if (!view.layer || NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) return;
@@ -133,10 +156,15 @@ static void settle(NSView *view) {
     }
     if ([key isEqual:@"dot"] && self.title.length) {
         fg=self.highlighted ? NSColor.whiteColor : ink(0xffce32);
-        NSFont *font=[NSFont systemFontOfSize:10 weight:NSFontWeightBlack];
+        NSFont *font=[NSFont systemFontOfSize:9.5 weight:NSFontWeightBlack];
         NSDictionary *style=@{NSFontAttributeName:font,NSForegroundColorAttributeName:fg};
         NSSize size=[self.title sizeWithAttributes:style];
-        [self.title drawAtPoint:NSMakePoint(round(NSMidX(r)-size.width/2),round(NSMidY(r)-size.height/2)) withAttributes:style];
+        NSPoint origin=NSMakePoint(round(NSWidth(r)-size.width)*.5+.5,
+            round(NSHeight(r)-size.height)*.5+(NSGraphicsContext.currentContext.isFlipped ? .5 : -.5));
+        BOOL animate=!self.highlighted && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+        pulseText(r,fg,animate,.5-.5*cos(now()*2*M_PI/1.5),^{
+            [self.title drawAtPoint:origin withAttributes:style];
+        });
         return;
     }
     if ([key isEqual:@"dot"] && self.image && !self.image.isTemplate) {
@@ -197,21 +225,16 @@ static NSUInteger priority(NSString *status) {
     CGFloat size=[NSFont systemFontSizeForControlSize:NSControlSizeMini];
     CGContextRef ctx=NSGraphicsContext.currentContext.CGContext;
     if (stage==3) {
-        size*=1.21+.12*wave;
-        if (!_current) title.size.width-=3;
-        title.origin.y+=1.7*sin(phase*2*M_PI);
-        CGContextBeginTransparencyLayer(ctx,NULL);
+        // Fit once and pulse around the center. Reflowing each frame can
+        // make the last word blink in and out at the truncation boundary.
+        CGFloat available=NSWidth(title)-10-((_icon.length || _pinned) ? 16 : 0);
+        CGFloat width=[_text sizeWithAttributes:@{NSFontAttributeName:[NSFont systemFontOfSize:size weight:_current ? NSFontWeightBold : NSFontWeightMedium]}].width;
+        size*=MAX(1,MIN(1.33,(available-1)/MAX(1,width)));
     }
-    legend(title,_text,symbol(_icon ?: (_pinned ? @"pin.fill" : nil)),11,fg,
-           [NSFont systemFontOfSize:size weight:_current ? NSFontWeightBold : NSFontWeightMedium]);
-    if (stage==3) {
-        CGContextSetBlendMode(ctx,kCGBlendModeSourceAtop);
-        CGFloat x=NSMinX(title)-32+phase*(NSWidth(title)+64);
-        NSColor *tint=[accent blendedColorWithFraction:.12 ofColor:NSColor.whiteColor];
-        NSGradient *shine=[[NSGradient alloc] initWithColors:@[fg,tint,NSColor.whiteColor,tint,fg]];
-        [shine drawFromPoint:NSMakePoint(x-28,8) toPoint:NSMakePoint(x+28,22) options:0];
-        CGContextEndTransparencyLayer(ctx);
-    }
+    NSFont *font=[NSFont systemFontOfSize:size weight:_current ? NSFontWeightBold : NSFontWeightMedium];
+    pulseText(title,accent,self.highlighted || _pending ? 0 : stage/3.,wave,^{
+        legend(title,self.text,symbol(self.icon ?: (self.pinned ? @"pin.fill" : nil)),11,fg,font);
+    });
     if (_pending) {
         [NSColor.controlAccentColor setFill];
         NSRect line=NSMakeRect(NSMidX(self.bounds)-8,self.isFlipped ? NSHeight(self.bounds)-3 : 1,16,2);
@@ -295,16 +318,18 @@ static void drawRoots(Entry *lead, CGFloat x, NSSize size) {
     double clock=now();
     uint32_t seed=137;
     CGFloat front=MIN(x+9,12+x*(age-rootStart)/30);
-    for (int i=0;i<195;i++) {
+    // Jitter one fixed pixel per cell. Keep the status glyph clear and
+    // soften the field through the label without cutting a hole around it.
+    for (int i=0;i<28*7;i++) {
         seed=seed*1664525u+1013904223u;
-        CGFloat px=1+(x+7)*(seed&65535)/65536.;
-        CGFloat py=1+(size.height-2)*(seed>>16)/65536.;
-        if (px>front) continue;
-        CGFloat flicker=.61+.39*sin(clock*(5+i%13)+seed*.003);
-        CGFloat r=i%9 ? .56 : .96;
-        CGFloat density=fabs(py-mid)<7 ? .36 : .89;
-        CGContextSetAlpha(c,density*flicker*MIN(1,(front-px)/4));
-        CGContextFillRect(c,CGRectMake(round(px*2)*.5-r,round(py*2)*.5-r,2*r,2*r));
+        CGFloat px=(i%28+.22+.56*(seed&65535)/65536.)*(x+9)/28;
+        CGFloat py=(i/28+.25+.5*(seed>>16)/65536.)*size.height/7;
+        if (px>front || hypot(px-x,py-mid)<9) continue;
+        CGFloat light=.5+.5*sin(clock*(4+i%9)+seed*.003);
+        CGFloat side=i%9 ? 1 : 1.5;
+        CGFloat density=.22+.72*smoothstep(5,12,fabs(py-mid));
+        CGContextSetAlpha(c,density*(.32+.68*light*light)*smoothstep(0,5,front-px));
+        CGContextFillRect(c,CGRectMake(round(2*px-side)*.5,round(2*py-side)*.5,side,side));
     }
     for (int side=-1;side<=1;side+=2) {
         for (int branch=0;branch<7;branch++) {
@@ -312,13 +337,13 @@ static void drawRoots(Entry *lead, CGFloat x, NSSize size) {
             CGFloat length=branch ? 42+branch*13+side*6 : size.width*.5;
             for (CGFloat j=0;j<length && start+j<reach;j+=branch ? 4.7 : 2.8) {
                 CGFloat d=start+j,t=j/length;
-                CGFloat y=11.3+1.14*sin(d*.047+side*.4);
-                if (branch) y+=((branch%2 ? 8.6 : 14.25)-y)*(2*t-t*t);
+                CGFloat y=11.2+1.05*sin(d*.047);
+                if (branch) y+=((branch%2 ? 9.1 : 13.65)-y)*(2*t-t*t);
                 double phase=d*17.53+side*branch*41.7;
-                CGFloat r=.71+.28*sin(phase);
-                CGFloat flicker=.64+.36*sin(clock*(10+6*cos(phase))+phase);
+                CGFloat pixel=sin(phase)>.55 ? 1.5 : 1;
+                CGFloat flicker=.63+.34*sin(clock*(8+4*cos(phase))+phase);
                 CGContextSetAlpha(c,flicker*(1-.45*t)*MIN(1,(reach-d)/6));
-                CGContextFillRect(c,CGRectMake(x+d-r,mid+side*y-r,2*r,2*r));
+                CGContextFillRect(c,CGRectMake(round(2*(x+d)-pixel)*.5,round(2*(mid+side*y)-pixel)*.5,pixel,pixel));
             }
         }
     }
@@ -383,6 +408,7 @@ static void drawRoots(Entry *lead, CGFloat x, NSSize size) {
     return b;
 }
 - (void)applicationWillTerminate:(NSNotification *)note {
+    StopCapsPulse();
     UpdateKeyboardPulse(NO);
 }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
@@ -533,25 +559,10 @@ static void drawRoots(Entry *lead, CGFloat x, NSSize size) {
         _dot.accessibilityLabel=idle ? @"Work reminder, open Dot panel" : @"Open Dot panel";
         _dot.needsDisplay=YES;
     }
-    BOOL animate=idle && _shown && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-    if (!animate) { [_dot.layer removeAnimationForKey:@"idlePulse"]; [_dot.layer removeAnimationForKey:@"idleScale"]; return; }
-    if (![_dot.layer animationForKey:@"idlePulse"]) {
-        // Four complete cycles per second, confined to the lettering on black.
-        CABasicAnimation *pulse=[CABasicAnimation animationWithKeyPath:@"opacity"];
-        pulse.fromValue=@1; pulse.toValue=@.80;
-        pulse.duration=.125; pulse.autoreverses=YES; pulse.repeatCount=HUGE_VALF;
-        pulse.timingFunction=[CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        [_dot.layer addAnimation:pulse forKey:@"idlePulse"];
-        CAKeyframeAnimation *pop=[CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
-        pop.values=@[@1,@.88,@1.04,@.94,@1,@1];
-        pop.keyTimes=@[@0,@.12,@.24,@.38,@.53,@1];
-        pop.calculationMode=kCAAnimationCubic;
-        pop.duration=1.6; pop.repeatCount=HUGE_VALF;
-        [_dot.layer addAnimation:pop forKey:@"idleScale"];
-    }
 }
+
 - (void)sync {
-    [self updateReminder];
+    [self updateMotion];
     BOOL recording=[_state[@"recording"] boolValue];
     BOOL wasRecording=_speak.bezelColor!=nil;
     if (recording) { _starting=NO; _speak.missed=NO; }
@@ -593,13 +604,14 @@ static void drawRoots(Entry *lead, CGFloat x, NSSize size) {
                     if (self->_shown) [(BarKey *)self->_speak sample:sample];
                 });
             }
-            if (!front) return;
             if (now()>=refresh && dispatch_semaphore_wait(available,DISPATCH_TIME_NOW)==0) {
                 refresh=now()+1;
                 dispatch_async(reader,^{
                     @autoreleasepool {
                         NSDictionary *catalog=BarCatalog();
                         dispatch_async(dispatch_get_main_queue(),^{
+                            UpdateCapsPulse([catalog[@"since"] count]>0);
+                            if (!front) return;
                             UpdateKeyboardPulse([catalog[@"keyboardIdle"] boolValue] && !self->_starting &&
                                 !self->_queue.pending && ![self->_state[@"recording"] boolValue] && [self->_state[@"canDictate"] boolValue]);
                             if (![catalog isEqual:self->_catalog] && [catalog[@"chats"] count]) {
@@ -690,15 +702,18 @@ static void drawRoots(Entry *lead, CGFloat x, NSSize size) {
 }
 - (void)motionChanged:(NSNotification *)note {
     [self updateMotion];
+    _dot.needsDisplay=YES;
     for (NSUInteger i=0;i<_items.count;i++) [_strip itemViewForItemAtIndex:i].needsDisplay=YES;
 }
 - (void)updateMotion {
     [self updateReminder];
-    BOOL active=_shown && _page && ![self isProject] && [_catalog[@"since"] count] &&
+    BOOL active=_shown && _page && (_dot.title.length || (![self isProject] && [_catalog[@"since"] count])) &&
                 !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
     if (!active) { _roots.hidden=YES; [_motion invalidate]; _motion=nil; return; }
     if (_motion) return;
     _motion=[NSTimer scheduledTimerWithTimeInterval:1./30 repeats:YES block:^(NSTimer * __unused timer) {
+        if (self->_dot.title.length && !self->_options && !self->_editing)
+            self->_dot.needsDisplay=YES;
         BOOL paused=self->_options || self->_editing || self->_tracking || self->_away;
         Entry *first=paused || !self->_strip.numberOfItems ? nil : (Entry *)[self->_strip itemViewForItemAtIndex:0];
         BOOL flowing=first.attentionSince && NSDate.date.timeIntervalSince1970-first.attentionSince>=rootStart;

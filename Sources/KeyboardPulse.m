@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
+#import <IOKit/hid/IOHIDManager.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <objc/runtime.h>
@@ -102,4 +103,95 @@ void UpdateKeyboardPulse(BOOL eligible) {
     }
     if (!KBPulseTimer)
         KBPulseTimer=[NSTimer scheduledTimerWithTimeInterval:1.35 repeats:YES block:^(__unused NSTimer *timer) { KBPulseTick(); }];
+}
+
+// The catalog refresh drives the cadence. Never post key events or change modifiers.
+
+static dispatch_queue_t capsQueue;
+static IOHIDDeviceRef keyboard;
+static IOHIDElementRef led;
+static BOOL lit;
+static unsigned sequence;
+static double nextPair;
+
+static BOOL capsEnabled(void) {
+    return (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState)&kCGEventFlagMaskAlphaShift)!=0;
+}
+
+static BOOL writeLight(BOOL on) {
+    IOHIDValueRef value=IOHIDValueCreateWithIntegerValue(NULL,led,0,on);
+    if (!value) return NO;
+    IOReturn result=IOHIDDeviceSetValue(keyboard,led,value);
+    CFRelease(value);
+    if (result==kIOReturnSuccess) lit=on;
+    return result==kIOReturnSuccess;
+}
+
+static void releaseLight(void) {
+    sequence++;
+    if (!keyboard) return;
+    if (lit && !capsEnabled()) writeLight(NO);
+    IOHIDDeviceClose(keyboard,0);
+    CFRelease(led); CFRelease(keyboard);
+    keyboard=NULL; led=NULL; lit=NO;
+}
+
+static BOOL findLight(void) {
+    IOHIDManagerRef manager=IOHIDManagerCreate(NULL,0);
+    if (!manager) return NO;
+    IOHIDManagerSetDeviceMatching(manager,(__bridge CFDictionaryRef)@{
+        @"PrimaryUsagePage":@1, @"PrimaryUsage":@6, @"Built-In":@YES});
+    NSSet *devices=CFBridgingRelease(IOHIDManagerCopyDevices(manager));
+    CFRelease(manager);
+    for (id device in devices) {
+        IOHIDDeviceRef k=(__bridge IOHIDDeviceRef)device;
+        NSArray *elements=CFBridgingRelease(IOHIDDeviceCopyMatchingElements(k,NULL,0));
+        for (id item in elements) {
+            IOHIDElementRef e=(__bridge IOHIDElementRef)item;
+            if (IOHIDElementGetType(e)!=kIOHIDElementTypeOutput ||
+                IOHIDElementGetUsagePage(e)!=kHIDPage_LEDs || IOHIDElementGetUsage(e)!=kHIDUsage_LED_CapsLock) continue;
+            if (IOHIDDeviceOpen(k,0)!=kIOReturnSuccess) return NO;
+            keyboard=(IOHIDDeviceRef)CFRetain(k);
+            led=(IOHIDElementRef)CFRetain(e);
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void blink(unsigned token, unsigned step) {
+    if (token!=sequence) return;
+    if (step==3 || capsEnabled() || !writeLight(step!=1)) { releaseLight(); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(step==1 ? 150 : 130)*NSEC_PER_MSEC),
+                   capsQueue,^{ blink(token,step+1); });
+}
+
+void UpdateCapsPulse(BOOL waiting) {
+    if (!capsQueue) {
+        if (!waiting) return;
+        capsQueue=dispatch_queue_create("caps.led",DISPATCH_QUEUE_SERIAL);
+        // launchd can stop the helper between flashes.
+        static dispatch_source_t termination;
+        signal(SIGTERM,SIG_IGN);
+        termination=dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL,SIGTERM,0,dispatch_get_main_queue());
+        dispatch_source_set_event_handler(termination,^{ [NSApp terminate:nil]; });
+        dispatch_resume(termination);
+    }
+    BOOL eligible=waiting && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    dispatch_async(capsQueue,^{
+        if (!eligible || capsEnabled()) { releaseLight(); nextPair=0; return; }
+        double now=CACurrentMediaTime();
+        if (now<nextPair || keyboard) return;
+        nextPair=now+3;
+        if (!KBPClamshellOpen() || !KBPScreenIsLit()) return;
+        if (!findLight()) { nextPair=now+60; return; }
+        IOHIDValueRef initial=NULL;
+        if (IOHIDDeviceGetValue(keyboard,led,&initial)!=kIOReturnSuccess || !initial ||
+            IOHIDValueGetIntegerValue(initial)) { releaseLight(); return; }
+        blink(sequence,0);
+    });
+}
+
+void StopCapsPulse(void) {
+    if (capsQueue) dispatch_sync(capsQueue,^{ releaseLight(); });
 }
